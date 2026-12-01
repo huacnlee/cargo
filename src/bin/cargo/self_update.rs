@@ -11,6 +11,9 @@
 //! Off with `CARGO_FORK_AUTO_UPDATE=0`, in CI (`CI` set), for builds that are
 //! not a release (no `CARGO_FORK_RELEASE`) and for a cargo that is not the
 //! installed one (e.g. `./target/debug/cargo`).
+//!
+//! `cargo self-update` runs the same update in the foreground, whenever asked
+//! and whatever the settings above, and reports the outcome.
 
 use std::env;
 use std::fs;
@@ -23,6 +26,7 @@ use cargo::GlobalContext;
 use cargo::util::CargoResult;
 
 const REPO: &str = "https://github.com/huacnlee/cargo";
+const SITE: &str = "https://huacnlee.github.io/cargo";
 /// Set on the detached child: run the update instead of a command.
 const CHILD_ENV: &str = "__CARGO_FORK_SELF_UPDATE";
 const STAMP_FILE: &str = ".fork-update";
@@ -38,11 +42,74 @@ pub fn run_if_child() -> bool {
         return false;
     };
     let message = match update(&home) {
-        Ok(message) => message,
+        Ok(outcome) => outcome.to_string(),
         Err(e) => format!("failed: {e:#}"),
     };
-    let _ = fs::write(home.join(LOG_FILE), format!("{} {message}\n", unix_now()));
+    write_log(&home, &message);
     true
+}
+
+/// `cargo self-update`: updates now, in the foreground.
+pub fn run_now(gctx: &GlobalContext) -> CargoResult<()> {
+    let reinstall = format!(
+        "install a release with `curl -fsSL {SITE}/install.sh | sh` \
+         (Windows: `irm {SITE}/install.ps1 | iex`)"
+    );
+    if RELEASE.is_none() {
+        bail!("this cargo is not a release build of huacnlee/cargo; {reinstall}");
+    }
+    let home = gctx.cargo_home().as_path_unlocked().to_path_buf();
+    let exe = env::current_exe().context("finding this cargo's path")?;
+    if !is_installed(&exe, &home) {
+        let installed = home
+            .join("bin")
+            .join(format!("cargo{}", env::consts::EXE_SUFFIX));
+        bail!(
+            "only the installed cargo updates itself; run `{} self-update` \
+             instead of {}, or {reinstall}",
+            installed.display(),
+            exe.display(),
+        );
+    }
+    gctx.shell()
+        .status("Checking", "the latest release of huacnlee/cargo")?;
+    let outcome = match update(&home) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            write_log(&home, &format!("failed: {e:#}"));
+            return Err(e);
+        }
+    };
+    write_log(&home, &outcome.to_string());
+    // Counts as today's check.
+    let _ = fs::write(home.join(STAMP_FILE), "");
+    match outcome {
+        Outcome::UpToDate(current) => gctx
+            .shell()
+            .note(format!("huacnlee/cargo {current} is the latest release")),
+        Outcome::Updated { from, to } => gctx
+            .shell()
+            .status("Updated", format!("huacnlee/cargo {from} -> {to}")),
+    }
+}
+
+/// What an update did.
+enum Outcome {
+    UpToDate(String),
+    Updated { from: String, to: String },
+}
+
+impl std::fmt::Display for Outcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Outcome::UpToDate(current) => write!(f, "up to date ({current})"),
+            Outcome::Updated { from, to } => write!(f, "updated {from} -> {to}"),
+        }
+    }
+}
+
+fn write_log(home: &Path, message: &str) {
+    let _ = fs::write(home.join(LOG_FILE), format!("{} {message}\n", unix_now()));
 }
 
 /// Starts the detached update check when it is due.
@@ -136,7 +203,7 @@ fn no_window(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
-fn update(home: &Path) -> CargoResult<String> {
+fn update(home: &Path) -> CargoResult<Outcome> {
     let current = RELEASE.context("not a release build")?;
     let bin = home.join("bin");
     let target = bin.join(format!("cargo{}", env::consts::EXE_SUFFIX));
@@ -146,7 +213,7 @@ fn update(home: &Path) -> CargoResult<String> {
 
     let latest = latest_release()?;
     if !is_newer(&latest, current) {
-        return Ok(format!("up to date ({current})"));
+        return Ok(Outcome::UpToDate(current.to_string()));
     }
     let triple = host_triple()?;
     let ext = if cfg!(windows) { "zip" } else { "tar.gz" };
@@ -193,7 +260,10 @@ fn update(home: &Path) -> CargoResult<String> {
             &keep.join(format!("cargo{}", env::consts::EXE_SUFFIX)),
         );
     }
-    Ok(format!("updated {current} -> {latest}"))
+    Ok(Outcome::Updated {
+        from: current.to_string(),
+        to: latest,
+    })
 }
 
 /// The newest release, from where `releases/latest` redirects to.

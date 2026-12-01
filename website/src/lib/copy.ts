@@ -50,7 +50,7 @@ export const copy = {
     platform: 'Platform', unix: 'macOS and Linux', windows: 'Windows',
     copyCommand: 'Copy command', copied: 'Copied', copyFailed: 'Copy failed. Select the command and copy it.',
     installNote: 'Installs over <code>~/.cargo/bin/cargo</code> and keeps the rustup proxy as <code>cargo.rustup</code>. <code>cargo +nightly</code> and <code>rust-toolchain.toml</code> keep working. Run the script with <code>--uninstall</code> to put the proxy back.',
-    updateNote: '<strong>Install once, stay current.</strong> At most once a day, after a command, cargo checks for a new release in the background and installs it: checksum verified, renamed into place, nothing printed. The last result is in <code>~/.cargo/.fork-update.log</code>. Set <code>CARGO_FORK_AUTO_UPDATE=0</code> to turn it off; it never runs in CI.',
+    updateNote: '<strong>Install once, stay current.</strong> At most once a day, after a command, cargo checks for a new release in the background and installs it: checksum verified, renamed into place, nothing printed. The last result is in <code>~/.cargo/.fork-update.log</code>. Set <code>CARGO_FORK_AUTO_UPDATE=0</code> to turn it off; it never runs in CI. <code>cargo self-update</code> updates right away.',
 
     whyTitle: 'Why I built this',
     whyShort: (href: string) => `Rust is one of the most valuable languages of the AI era, but <code>target</code> became my biggest headache: a 2 TB drive was not enough. The tools I tried did not solve it, so I changed Cargo itself. <a href="${href}">Read the background</a>.`,
@@ -146,7 +146,7 @@ export const copy = {
     platform: '平台', unix: 'macOS 和 Linux', windows: 'Windows',
     copyCommand: '复制命令', copied: '已复制', copyFailed: '复制失败，请手动选中命令复制。',
     installNote: '安装时会覆盖 <code>~/.cargo/bin/cargo</code>，并把 rustup 代理保留为 <code>cargo.rustup</code>。<code>cargo +nightly</code> 和 <code>rust-toolchain.toml</code> 照常可用。用 <code>--uninstall</code> 运行脚本可以恢复代理。',
-    updateNote: '<strong>安装一次，自动更新。</strong>执行命令后，cargo 最多每天一次在后台检查新版本并安装：校验 checksum，重命名替换，不输出任何内容。最近一次的结果在 <code>~/.cargo/.fork-update.log</code>。设置 <code>CARGO_FORK_AUTO_UPDATE=0</code> 可以关闭；在 CI 中不会运行。',
+    updateNote: '<strong>安装一次，自动更新。</strong>执行命令后，cargo 最多每天一次在后台检查新版本并安装：校验 checksum，重命名替换，不输出任何内容。最近一次的结果在 <code>~/.cargo/.fork-update.log</code>。设置 <code>CARGO_FORK_AUTO_UPDATE=0</code> 可以关闭；在 CI 中不会运行。<code>cargo self-update</code> 可以立即更新。',
 
     whyTitle: '为什么做这个项目',
     whyShort: (href: string) => `Rust 是 AI 时代非常有价值的编程语言，但 <code>target</code> 成了我最头疼的问题：买了 2T 的硬盘都不够。试过的工具都没有解决，所以我直接改造了 Cargo。<a href="${href}">阅读完整背景</a>。`,

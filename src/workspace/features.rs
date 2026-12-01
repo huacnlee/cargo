@@ -127,7 +127,6 @@ use std::str::FromStr;
 use anyhow::{Error, bail};
 use cargo_util::ProcessBuilder;
 use serde::{Deserialize, Serialize};
-use tracing::debug;
 
 use crate::GlobalContext;
 use crate::resolver::ResolveBehavior;
@@ -844,7 +843,6 @@ macro_rules! unstable_cli_options {
                     ),*
                 };
 
-                unstable.build_dir_new_layout = !is_new_build_dir_layout_opt_out();
                 // Lets builds of several checkouts sharing a build-dir run concurrently.
                 unstable.fine_grain_locking =
                     !is_fine_grain_locking_opt_out() && !is_fork_defaults_opt_out();
@@ -889,7 +887,6 @@ unstable_cli_options!(
     binary_dep_depinfo: bool = ("Track changes to dependency artifacts"),
     bindeps: bool = ("Allow Cargo packages to depend on bin, cdylib, and staticlib crates, and use the artifacts built by those crates"),
     build_analysis: bool = ("Record and persist build metrics across runs, with commands to query past builds."),
-    build_dir_new_layout: bool = ("Use the new build-dir filesystem layout"),
     #[serde(deserialize_with = "deserialize_comma_separated_list")]
     build_std: Option<Vec<String>>  = ("Enable Cargo to compile the standard library itself as part of a crate graph compilation"),
     #[serde(deserialize_with = "deserialize_comma_separated_list")]
@@ -904,7 +901,7 @@ unstable_cli_options!(
     fix_edition: Option<FixEdition> = ("Permanently unstable edition migration helper"),
     gc: bool = ("Track cache usage and \"garbage collect\" unused files"),
     #[serde(deserialize_with = "deserialize_git_features")]
-    git: Option<GitFeatures> = ("Enable support for shallow git fetch operations"),
+    git: Option<GitFeatures> = ("Enable support for unstable git operations"),
     #[serde(deserialize_with = "deserialize_gitoxide_features")]
     gitoxide: Option<GitoxideFeatures> = ("Use gitoxide for the given git interactions, or all of them if no argument is given"),
     hint_min_opt_level: bool = ("Enable the `hints.min-opt-level` manifest key"),
@@ -936,6 +933,7 @@ unstable_cli_options!(
     separate_nightlies: bool,
     skip_rustdoc_fingerprint: bool,
     target_applies_to_host: bool = ("Enable the `target-applies-to-host` key in the .cargo/config.toml file"),
+    term_graphics: bool = ("Enable the `term.graphics` key in the .cargo/config.toml file"),
     unstable_options: bool = ("Allow the usage of unstable options"),
 );
 
@@ -1061,6 +1059,8 @@ pub struct GitFeatures {
     pub shallow_index: bool,
     /// When cloning git dependencies, perform a shallow clone and maintain shallowness on subsequent fetches.
     pub shallow_deps: bool,
+    /// check out git dependencies with the `git` CLI
+    pub checkout: bool,
 }
 
 impl GitFeatures {
@@ -1068,14 +1068,15 @@ impl GitFeatures {
         GitFeatures {
             shallow_index: true,
             shallow_deps: true,
+            checkout: true,
         }
     }
 
     fn expecting() -> String {
-        let fields = ["`shallow-index`", "`shallow-deps`"];
+        let fields = ["`shallow-index`", "`shallow-deps`", "`checkout`"];
         format!(
             "unstable 'git' only takes {} as valid inputs",
-            fields.join(" and ")
+            fields.join(", ")
         )
     }
 }
@@ -1136,12 +1137,14 @@ fn parse_git(it: impl Iterator<Item = impl AsRef<str>>) -> CargoResult<Option<Gi
     let GitFeatures {
         shallow_index,
         shallow_deps,
+        checkout,
     } = &mut out;
 
     for e in it {
         match e.as_ref() {
             "shallow-index" => *shallow_index = true,
             "shallow-deps" => *shallow_deps = true,
+            "checkout" => *checkout = true,
             _ => {
                 bail!(GitFeatures::expecting())
             }
@@ -1276,8 +1279,6 @@ impl CliUnstable {
         for flag in flags {
             self.add(flag, &mut warnings)?;
         }
-
-        self.implicitly_enable_features_if_needed();
 
         Ok(warnings)
     }
@@ -1480,6 +1481,7 @@ impl CliUnstable {
             "script" => self.script = parse_empty(k, v)?,
             "target-applies-to-host" => self.target_applies_to_host = parse_empty(k, v)?,
             "panic-immediate-abort" => self.panic_immediate_abort = parse_empty(k, v)?,
+            "term-graphics" => self.term_graphics = parse_empty(k, v)?,
             "unstable-options" => self.unstable_options = parse_empty(k, v)?,
             _ => bail!(
                 "\
@@ -1567,13 +1569,6 @@ impl CliUnstable {
             );
         }
     }
-
-    fn implicitly_enable_features_if_needed(&mut self) {
-        if self.fine_grain_locking && !self.build_dir_new_layout {
-            debug!("-Zbuild-dir-new-layout implicitly enabled by -Zfine-grain-locking");
-            self.build_dir_new_layout = true;
-        }
-    }
 }
 
 /// Returns the current release channel ("stable", "beta", "nightly", "dev").
@@ -1624,6 +1619,11 @@ pub fn uses_nightly_defaults(rustc_version: &semver::Version) -> bool {
         || (!is_fork_defaults_opt_out() && matches!(rustc_version.pre.as_str(), "dev" | "nightly"))
 }
 
+/// Temporary escape hatch to keep uplifting rlibs into the target-dir.
+///
+/// Not part of the public interface.
+/// To be removed once it has shipped in one or two stable releases.
+/// See <https://github.com/rust-lang/cargo/issues/17278>.
 #[expect(
     clippy::disallowed_methods,
     reason = "Temporary opt out that is not part of the public interface"
@@ -1652,14 +1652,6 @@ pub fn is_fork_defaults_opt_out() -> bool {
 )]
 fn is_fine_grain_locking_opt_out() -> bool {
     std::env::var("__CARGO_TEMPORARY_FINE_GRAIN_LOCKING_OPT_OUT").as_deref() == Ok("1")
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "Temporary opt out that is not part of the public interface"
-)]
-fn is_new_build_dir_layout_opt_out() -> bool {
-    std::env::var("__CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT").as_deref() == Ok("1")
 }
 
 /// Generate a link to Cargo documentation for the current release channel

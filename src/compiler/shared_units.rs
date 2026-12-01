@@ -130,8 +130,7 @@ pub struct SharedUnits {
 impl SharedUnits {
     pub fn new(bcx: &BuildContext<'_, '_>) -> CargoResult<Option<SharedUnits>> {
         let gctx = bcx.gctx;
-        if !gctx.cli_unstable().build_dir_new_layout
-            || crate::workspace::features::is_fork_defaults_opt_out()
+        if crate::workspace::features::is_fork_defaults_opt_out()
             || gctx.get_env_os("CARGO_SHARE_WORKSPACE_UNITS") == Some("0".as_ref())
         {
             return Ok(None);

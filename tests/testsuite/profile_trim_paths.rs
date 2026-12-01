@@ -71,7 +71,7 @@ fn one_option() {
     --remap-path-scope={option} \
     --remap-path-prefix=[ROOT]/foo=. \
     --remap-path-prefix=[..]/lib/rustlib/src/rust=/rustc/[..]
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 ",
             ))
             .run();
@@ -124,7 +124,7 @@ From [ROOTURL]/registry
 [RUNNING] `rustc [..]--remap-path-scope=object --remap-path-prefix=[ROOT]/home/.cargo/registry/src/[..]=/cargo/registry/[..] --remap-path-prefix=[..]/lib/rustlib/src/rust=/rustc/[..]`
 [COMPILING] foo v0.0.1 ([ROOT]/foo)
 [RUNNING] `rustc [..]--remap-path-scope=object --remap-path-prefix=[ROOT]/foo=. --remap-path-prefix=[..]/lib/rustlib/src/rust=/rustc/[..]`
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 [RUNNING] `target/debug/foo[EXE]`
 
 "#]])
@@ -230,7 +230,7 @@ From [ROOTURL]/registry
 [RUNNING] `rustc --crate-name bar [..]--remap-path-scope=object --remap-path-prefix=[ROOT]/home/.cargo/registry/src/[..]=/cargo/registry/[..] --remap-path-prefix=[ROOT]/foo/target=/cargo/build-dir --remap-path-prefix=[..]/lib/rustlib/src/rust=/rustc/[..]
 [COMPILING] foo v0.0.1 ([ROOT]/foo)
 [RUNNING] `rustc --crate-name foo [..]--remap-path-scope=object --remap-path-prefix=[ROOT]/foo=. --remap-path-prefix=[..]/lib/rustlib/src/rust=/rustc/[..]`
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 [RUNNING] `target/debug/foo[EXE]`
 
 "#]])
@@ -287,7 +287,7 @@ From [ROOTURL]/bar
 [RUNNING] `rustc [..]--remap-path-scope=object --remap-path-prefix=[ROOT]/home/.cargo/git/checkouts/bar-[..]=/cargo/git/[..] --remap-path-prefix=[..]/lib/rustlib/src/rust=/rustc/[..]`
 [COMPILING] foo v0.0.1 ([ROOT]/foo)
 [RUNNING] `rustc [..]--remap-path-scope=object --remap-path-prefix=[ROOT]/foo=. --remap-path-prefix=[..]/lib/rustlib/src/rust=/rustc/[..]`
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 [RUNNING] `target/debug/foo[EXE]`
 
 "#]])
@@ -363,7 +363,7 @@ cocktail-bar/src/lib.rs
 [RUNNING] `rustc [..]--remap-path-scope=object --remap-path-prefix=[ROOT]/foo=. --remap-path-prefix=[..]/lib/rustlib/src/rust=/rustc/[..]`
 [COMPILING] foo v0.0.1 ([ROOT]/foo)
 [RUNNING] `rustc [..]--remap-path-scope=object --remap-path-prefix=[ROOT]/foo=. --remap-path-prefix=[..]/lib/rustlib/src/rust=/rustc/[..]`
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 [RUNNING] `target/debug/foo[EXE]`
 
 "#]])
@@ -436,7 +436,7 @@ fn path_dependency_outside_workspace() {
 [RUNNING] `rustc [..]--remap-path-scope=object --remap-path-prefix=[ROOT]/bar=/cargo/deps/bar-0.0.1 --remap-path-prefix=[..]/lib/rustlib/src/rust=/rustc/[..]`
 [COMPILING] foo v0.0.1 ([ROOT]/foo)
 [RUNNING] `rustc [..]--remap-path-scope=object --remap-path-prefix=[ROOT]/foo=. --remap-path-prefix=[..]/lib/rustlib/src/rust=/rustc/[..]`
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 [RUNNING] `target/debug/foo[EXE]`
 
 "#]])
@@ -538,7 +538,7 @@ fn vendored_dependencies() {
 [RUNNING] `rustc --crate-name baz [..]--remap-path-scope=object --remap-path-prefix=[ROOT]/foo=. --remap-path-prefix=[ROOT]/foo/target=/cargo/build-dir --remap-path-prefix=[..]/lib/rustlib/src/rust=/rustc/[..]`
 [COMPILING] foo v0.0.1 ([ROOT]/foo)
 [RUNNING] `rustc --crate-name foo [..]--remap-path-scope=object --remap-path-prefix=[ROOT]/foo=. --remap-path-prefix=[ROOT]/foo/target=/cargo/build-dir --remap-path-prefix=[..]/lib/rustlib/src/rust=/rustc/[..]`
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 [RUNNING] `target/debug/foo[EXE]`
 
 "#]]
@@ -645,7 +645,7 @@ fn vendored_dependencies_outside_workspace() {
 [RUNNING] `rustc --crate-name baz [..]--remap-path-scope=object --remap-path-prefix=[ROOT]/shared-vendor/baz=/cargo/deps/baz-0.0.1 --remap-path-prefix=[ROOT]/foo/target=/cargo/build-dir --remap-path-prefix=[..]/lib/rustlib/src/rust=/rustc/[..]`
 [COMPILING] foo v0.0.1 ([ROOT]/foo)
 [RUNNING] `rustc --crate-name foo [..]--remap-path-scope=object --remap-path-prefix=[ROOT]/foo=. --remap-path-prefix=[ROOT]/foo/target=/cargo/build-dir --remap-path-prefix=[..]/lib/rustlib/src/rust=/rustc/[..]`
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 [RUNNING] `target/debug/foo[EXE]`
 
 "#]]
@@ -745,7 +745,7 @@ fn local_package_with_build_script_codegen() {
 [RUNNING] `rustc --crate-name build_script_build [..]--remap-path-scope=object --remap-path-prefix=[ROOT]/foo=. --remap-path-prefix=[ROOT]/foo/target=/cargo/build-dir --remap-path-prefix=[..]/lib/rustlib/src/rust=/rustc/[..]`
 [RUNNING] `[ROOT]/foo/target/debug/build/foo/[HASH]/out/build_script_build`
 [RUNNING] `rustc --crate-name foo [..]--remap-path-scope=object --remap-path-prefix=[ROOT]/foo=. --remap-path-prefix=[ROOT]/foo/target=/cargo/build-dir --remap-path-prefix=[..]/lib/rustlib/src/rust=/rustc/[..]`
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 [RUNNING] `target/debug/foo[EXE]`
 
 "#]])
@@ -804,7 +804,7 @@ fn diagnostics_works() {
         .run();
 
     // The `all` scope includes `object`, so unremap files are emitted.
-    assert_eq!(p.glob("target/**/*.trim-paths.json").count(), 2);
+    assert_eq!(p.glob("target/**/*.trim-paths.json").count(), 1);
 }
 
 #[cfg(target_os = "macos")]
@@ -930,6 +930,7 @@ fn object_works_helper(split_debuginfo: &str, run: impl Fn(&std::path::Path) -> 
 
                 [profile.dev]
                 split-debuginfo = "{split_debuginfo}"
+                debug = true
            "#
             ),
         )
@@ -979,7 +980,7 @@ fn object_works_helper(split_debuginfo: &str, run: impl Fn(&std::path::Path) -> 
     --remap-path-scope=object \
     --remap-path-prefix=[ROOT]/foo=. \
     --remap-path-prefix=[..]/lib/rustlib/src/rust=/rustc/[..]
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 ",
         ))
         .run();
@@ -1125,6 +1126,7 @@ fn lldb_works_after_trimmed() {
 
                 [profile.dev]
                 trim-paths = "object"
+                debug = true
            "#,
         )
         .file(
@@ -1142,7 +1144,7 @@ fn lldb_works_after_trimmed() {
         .with_stderr_data(str![[r#"
 [COMPILING] foo v0.0.1 ([ROOT]/foo)
 [RUNNING] `rustc [..]--remap-path-scope=object --remap-path-prefix=[ROOT]/foo=. --remap-path-prefix=[..]/lib/rustlib/src/rust=/rustc/[..]`
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -1188,6 +1190,7 @@ fn gdb_works_after_trimmed() {
 
                 [profile.dev]
                 trim-paths = "object"
+                debug = true
            "#,
         )
         .file(
@@ -1205,7 +1208,7 @@ fn gdb_works_after_trimmed() {
         .with_stderr_data(str![[r#"
 [COMPILING] foo v0.0.0 ([ROOT]/foo)
 [RUNNING] `rustc [..]--remap-path-scope=object --remap-path-prefix=[ROOT]/foo=. --remap-path-prefix=[..]/lib/rustlib/src/rust=/rustc/[..]`
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -1267,6 +1270,7 @@ fn cdb_works_after_trimmed() {
 
                 [profile.dev]
                 trim-paths = "object"
+                debug = true
            "#,
         )
         .file(
@@ -1284,7 +1288,7 @@ fn cdb_works_after_trimmed() {
         .with_stderr_data(str![[r#"
 [COMPILING] foo v0.0.1 ([ROOT]/foo)
 [RUNNING] `rustc [..]--remap-path-scope=object --remap-path-prefix=[ROOT]/foo=. --remap-path-prefix=[..]/lib/rustlib/src/rust=/rustc/[..]`
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -1436,7 +1440,7 @@ fn workspace_remap_with_root_dir() {
 [RUNNING] `rustc [..]--remap-path-scope=object --remap-path-prefix=[ROOT]=. --remap-path-prefix=[ROOT]/foo/target=/cargo/build-dir --remap-path-prefix=[..]/lib/rustlib/src/rust=/rustc/[..]`
 [COMPILING] foo v0.0.1 ([ROOT]/foo)
 [RUNNING] `rustc [..]--remap-path-scope=object --remap-path-prefix=[ROOT]=. --remap-path-prefix=[ROOT]/foo/target=/cargo/build-dir --remap-path-prefix=[..]/lib/rustlib/src/rust=/rustc/[..]`
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -1499,7 +1503,7 @@ fn workspace_prefix_override_from_env() {
 [RUNNING] `rustc [..]--remap-path-prefix=[ROOT]/foo=/rustc-dev/1111111 --remap-path-prefix=member=/rustc-dev/1111111/member --remap-path-prefix=[ROOT]/foo/target=/cargo/build-dir [..]`
 [COMPILING] foo v0.0.1 ([ROOT]/foo)
 [RUNNING] `rustc [..]--remap-path-prefix=[ROOT]/foo=/rustc-dev/1111111 --remap-path-prefix=[ROOT]/foo/target=/cargo/build-dir [..]`
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -1559,7 +1563,7 @@ fn workspace_prefix_override_fingerprint() {
 [DIRTY] foo v0.0.1 ([ROOT]/foo): the profile configuration changed
 [COMPILING] foo v0.0.1 ([ROOT]/foo)
 [RUNNING] `rustc [..]--remap-path-prefix=[ROOT]/foo=/rustc-dev/2222222 [..]`
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -1593,7 +1597,7 @@ fn unremap_file_rebuild() {
     p.cargo("build --verbose")
         .with_stderr_data(str![[r#"
 [FRESH] foo v0.0.1 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -1613,7 +1617,7 @@ fn unremap_file_rebuild() {
 [DIRTY] foo v0.0.1 ([ROOT]/foo): couldn't read metadata for file `target/debug/[..]/foo[..].trim-paths.json`
 [COMPILING] foo v0.0.1 ([ROOT]/foo)
 [RUNNING] `rustc [..]`
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -1696,6 +1700,7 @@ fn unremap_file_in_json_messages() {
                 # Suppress the platform-default dSYM on macOS so that `filenames`
                 # in JSON message is identical on all non-MSVC platforms.
                 split-debuginfo = "off"
+                debug = true
            "#,
         )
         .file("src/main.rs", "fn main() {}")
@@ -1986,7 +1991,19 @@ const UNREMAP_MARKERS: &[&str] = &[
 ))]
 fn unremap_debugger_project() -> cargo_test_support::Project {
     Package::new("bar", "0.0.1")
-        .file("Cargo.toml", &basic_manifest("bar", "0.0.1"))
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "bar"
+                version = "0.0.1"
+                authors = []
+                edition = "2015"
+
+                [profile.dev]
+                debug = true
+            "#,
+        )
         .file(
             "src/lib.rs",
             r#"
@@ -1999,7 +2016,19 @@ fn unremap_debugger_project() -> cargo_test_support::Project {
 
     let _baz = project()
         .at("baz")
-        .file("Cargo.toml", &basic_manifest("baz", "0.0.1"))
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "baz"
+                version = "0.0.1"
+                authors = []
+                edition = "2015"
+
+                [profile.dev]
+                debug = true
+            "#,
+        )
         .file(
             "src/lib.rs",
             r#"
@@ -2025,6 +2054,7 @@ fn unremap_debugger_project() -> cargo_test_support::Project {
 
                 [profile.dev]
                 trim-paths = "object"
+                debug = true
            "#,
         )
         .file(
@@ -2202,4 +2232,181 @@ fn path_dependency_outside_workspace_moved_trim_paths_object() {
 #[cargo_test]
 fn path_dependency_outside_workspace_moved_trim_paths_all() {
     path_dep_outside_ws_and_move("all", true);
+}
+
+/// Builds a package and then moves `CARGO_HOME` to a new location.
+fn cargo_home_moved_trim_paths(
+    trim_paths: &str,
+) -> (cargo_test_support::Project, std::path::PathBuf) {
+    Package::new("bar", "0.0.1")
+        .file("Cargo.toml", &basic_manifest("bar", "0.0.1"))
+        .file("src/lib.rs", r#"pub fn f() { println!("{}", file!()); }"#)
+        .publish();
+    let git_project = git::new("baz", |project| {
+        project
+            .file("Cargo.toml", &basic_manifest("baz", "0.0.1"))
+            .file("src/lib.rs", r#"pub fn f() { println!("{}", file!()); }"#)
+    });
+    let url = git_project.url();
+
+    let p = project()
+        .file(
+            "Cargo.toml",
+            &format!(
+                r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2015"
+
+                [dependencies]
+                bar = "0.0.1"
+                baz = {{ git = "{url}" }}
+
+                [profile.dev]
+                trim-paths = "{trim_paths}"
+           "#
+            ),
+        )
+        .file("src/main.rs", "fn main() { bar::f(); baz::f(); }")
+        .build();
+
+    p.cargo("build").run();
+
+    let new_cargo_home = paths::home().join(".cargo-moved");
+    std::fs::rename(paths::cargo_home(), &new_cargo_home).unwrap();
+
+    (p, new_cargo_home)
+}
+
+#[cargo_test]
+fn cargo_home_moved_trim_paths_none() {
+    let (p, new_cargo_home) = cargo_home_moved_trim_paths("none");
+
+    p.cargo("build --verbose")
+        .env("CARGO_HOME", &new_cargo_home)
+        .with_stderr_data(
+            str![[r#"
+[DIRTY] bar v0.0.1: the path to the source changed
+[COMPILING] bar v0.0.1
+[RUNNING] `rustc --crate-name bar [..]`
+[DIRTY] baz v0.0.1 ([ROOTURL]/baz#[..]): the path to the source changed
+[COMPILING] baz v0.0.1 ([ROOTURL]/baz#[..])
+[RUNNING] `rustc --crate-name baz [..]`
+[COMPILING] foo v0.0.1 ([ROOT]/foo)
+[RUNNING] `rustc --crate-name foo [..]`
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+[DIRTY] foo v0.0.1 ([ROOT]/foo): info of dependency `[..]` changed
+
+"#]]
+            .unordered(),
+        )
+        .run();
+
+    p.process(&p.bin("foo"))
+        .with_stdout_data(str![[r#"
+[ROOT]/home/.cargo-moved/registry/src/-[..]/bar-0.0.1/src/lib.rs
+[ROOT]/home/.cargo-moved/git/checkouts/baz-[HASH]/[..]/src/lib.rs
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn cargo_home_moved_trim_paths_object() {
+    let (p, new_cargo_home) = cargo_home_moved_trim_paths("object");
+
+    p.cargo("build --verbose")
+        .env("CARGO_HOME", &new_cargo_home)
+        .with_stderr_data(
+            str![[r#"
+[FRESH] bar v0.0.1
+[FRESH] baz v0.0.1 ([ROOTURL]/baz#[..])
+[FRESH] foo v0.0.1 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+
+"#]]
+            .unordered(),
+        )
+        .run();
+
+    p.process(&p.bin("foo"))
+        .with_stdout_data(str![[r#"
+/cargo/registry/[..]/bar-0.0.1/src/lib.rs
+/cargo/git/[..]/src/lib.rs
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn cargo_home_moved_trim_paths_all() {
+    let (p, new_cargo_home) = cargo_home_moved_trim_paths("all");
+
+    p.cargo("build --verbose")
+        .env("CARGO_HOME", &new_cargo_home)
+        .with_stderr_data(
+            str![[r#"
+[FRESH] bar v0.0.1
+[FRESH] baz v0.0.1 ([ROOTURL]/baz#[..])
+[FRESH] foo v0.0.1 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
+
+"#]]
+            .unordered(),
+        )
+        .run();
+
+    p.process(&p.bin("foo"))
+        .with_stdout_data(str![[r#"
+/cargo/registry/[..]/bar-0.0.1/src/lib.rs
+/cargo/git/[..]/src/lib.rs
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn cargo_home_moved_trim_paths_object_with_diagnostics() {
+    Package::new("bar", "0.0.1")
+        .file("Cargo.toml", &basic_manifest("bar", "0.0.1"))
+        .file("src/lib.rs", "pub fn f() { let unused = 0; }")
+        .publish();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2015"
+
+                [dependencies]
+                bar = "0.0.1"
+
+                [profile.dev]
+                trim-paths = "object"
+           "#,
+        )
+        .file("src/lib.rs", "")
+        .build();
+
+    // `-vv` shows warnings of non-local packages.
+    p.cargo("build -vv").run();
+
+    let new_cargo_home = paths::home().join(".cargo-moved");
+    std::fs::rename(paths::cargo_home(), &new_cargo_home).unwrap();
+
+    // The `object` scope doesn't remap diagnostics,
+    // so cached warning replay still points to old `.cargo` rather than `.cargo-moved`.
+    p.cargo("build -vv")
+        .env("CARGO_HOME", &new_cargo_home)
+        .with_stderr_data(str![[r#"
+...
+[FRESH] bar v0.0.1
+[WARNING] unused variable: `unused`
+ --> [ROOT]/home/.cargo/registry/src/-[..]/bar-0.0.1/src/lib.rs:1:18
+...
+"#]])
+        .run();
 }

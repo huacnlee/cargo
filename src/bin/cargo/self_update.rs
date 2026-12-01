@@ -57,7 +57,7 @@ pub fn maybe_spawn(gctx: &GlobalContext) {
     {
         return;
     }
-    let home = gctx.home().as_path_unlocked().to_path_buf();
+    let home = gctx.cargo_home().as_path_unlocked().to_path_buf();
     let Ok(exe) = env::current_exe() else { return };
     if !is_installed(&exe, &home) {
         return;

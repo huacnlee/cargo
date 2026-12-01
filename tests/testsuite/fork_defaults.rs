@@ -479,3 +479,15 @@ fn crates_reading_their_path_are_not_shared() {
 "#]])
         .run();
 }
+
+#[cargo_test]
+fn self_update_needs_a_release_build() {
+    let p = project().file("src/lib.rs", "").build();
+    fork_cargo(&p, "self-update")
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[ERROR] this cargo is not a release build of huacnlee/cargo; install a release with `curl -fsSL https://huacnlee.github.io/cargo/install.sh | sh` (Windows: `irm https://huacnlee.github.io/cargo/install.ps1 | iex`)
+
+"#]])
+        .run();
+}

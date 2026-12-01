@@ -50,13 +50,14 @@ use std::marker;
 /// A type which can be deserialized as a configuration value which records
 /// where it was deserialized from.
 #[cfg_attr(feature = "unstable-schema", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "unstable-schema", schemars(with = "T"))]
-#[derive(Debug, PartialEq, Clone)]
+#[derive(Debug, PartialEq, Clone, serde::Serialize)]
+#[serde(transparent)]
 pub struct Value<T> {
     /// The inner value that was deserialized.
     pub val: T,
     /// The location where `val` was defined in configuration (e.g. file it was
     /// defined in, env var etc).
+    #[serde(skip)]
     pub definition: Definition,
 }
 
@@ -73,7 +74,7 @@ impl<T> From<T> for Value<T> {
     fn from(val: T) -> Self {
         Self {
             val,
-            definition: Definition::BuiltIn,
+            definition: Definition::builtin(),
         }
     }
 }
@@ -187,12 +188,12 @@ impl<'de> de::Deserialize<'de> for Definition {
     {
         let (discr, value) = <(u32, String)>::deserialize(deserializer)?;
         match discr {
-            0 => Ok(Definition::BuiltIn),
-            1 => Ok(Definition::Path(value.into())),
-            2 => Ok(Definition::Environment(value)),
+            0 => Ok(Definition::builtin()),
+            1 => Ok(Definition::path(value.into())),
+            2 => Ok(Definition::environment(value)),
             3 => {
                 let path = (value.len() > 0).then_some(value.into());
-                Ok(Definition::Cli(path))
+                Ok(Definition::cli(path))
             }
             _ => panic!("unexpected discriminant {discr} value {value}"),
         }

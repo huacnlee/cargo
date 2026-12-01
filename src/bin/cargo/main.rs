@@ -481,23 +481,44 @@ fn pin_rustup_toolchain() {
     // (older install.ps1 overwrote rustup.exe through the cargo.exe link), it
     // would ask `rustup` again, starting processes without end.
     const PIN_GUARD: &str = "__CARGO_FORK_PINNING_TOOLCHAIN";
-    if std::env::var_os("RUSTUP_TOOLCHAIN").is_some()
+    let toolchain = std::env::var_os("RUSTUP_TOOLCHAIN");
+    let has_home = std::env::var_os("RUSTUP_HOME").is_some();
+    // Both set: run through a rustup proxy, or set up like one.
+    if (toolchain.is_some() && has_home)
         || std::env::var_os("RUSTC").is_some()
         || std::env::var_os(PIN_GUARD).is_some()
     {
         return;
     }
-    let Ok(out) = std::process::Command::new("rustup")
-        .args(["show", "active-toolchain"])
-        .env(PIN_GUARD, "1")
-        .stderr(std::process::Stdio::null())
-        .output()
-    else {
-        return;
-    };
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    if let (true, Some(name)) = (out.status.success(), stdout.split_whitespace().next()) {
+    // Like the proxy, set the full toolchain name and `RUSTUP_HOME`: Cargo
+    // keys its cache of `rustc -vV` on them. A user's `RUSTUP_TOOLCHAIN=1.99.1`
+    // alone names no toolchain directory, so Cargo would run the `rustc`
+    // proxy, cache what one toolchain answered under a key that is the same
+    // for every toolchain, and give the next toolchain's build the units of
+    // the previous one (E0514). An absolute path is already exact.
+    if !toolchain
+        .as_deref()
+        .is_some_and(|t| std::path::Path::new(t).is_absolute())
+    {
+        let Ok(out) = std::process::Command::new("rustup")
+            .args(["show", "active-toolchain"])
+            .env(PIN_GUARD, "1")
+            .stderr(std::process::Stdio::null())
+            .output()
+        else {
+            return;
+        };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let (true, Some(name)) = (out.status.success(), stdout.split_whitespace().next()) else {
+            return;
+        };
         // SAFETY: single-threaded, before anything reads the environment.
         unsafe { std::env::set_var("RUSTUP_TOOLCHAIN", name) };
+    }
+    if !has_home {
+        if let Ok(home) = home::rustup_home() {
+            // SAFETY: as above.
+            unsafe { std::env::set_var("RUSTUP_HOME", home) };
+        }
     }
 }

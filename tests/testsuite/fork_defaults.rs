@@ -579,7 +579,20 @@ fn parallel_builds_of_shared_deps_do_not_deadlock() {
             }
             for p in projects {
                 let log = std::fs::read_to_string(log(p)).unwrap_or_default();
-                let tail: Vec<_> = log.lines().rev().take(40).collect();
+                // The first fingerprint mismatch per unit tells why a Cargo
+                // never reuses what another one built.
+                let mut seen = std::collections::HashSet::new();
+                eprintln!("--- {} (fingerprint mismatches) ---", p.root().display());
+                for line in log.lines() {
+                    let Some((_, rest)) = line.split_once("fingerprint of ") else {
+                        continue;
+                    };
+                    let unit = rest.split(" is ").next().unwrap_or_default();
+                    if seen.insert(unit.to_owned()) {
+                        eprintln!("{line}");
+                    }
+                }
+                let tail: Vec<_> = log.lines().rev().take(10).collect();
                 eprintln!("--- {} (last lines) ---", p.root().display());
                 for line in tail.into_iter().rev() {
                     eprintln!("{line}");

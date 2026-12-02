@@ -2006,9 +2006,25 @@ pub fn built_elsewhere(
     let fingerprint = Arc::clone(build_runner.fingerprints.get(unit)?);
     Some(move || {
         // Dependencies feed this fingerprint, so it is only final now.
-        fs::read_to_string(&loc).is_ok_and(|on_disk| {
-            !on_disk.is_empty() && on_disk == util::to_hex(fingerprint.hash_u64())
-        })
+        let expected = util::to_hex(fingerprint.hash_u64());
+        match fs::read_to_string(&loc) {
+            Ok(on_disk) if !on_disk.is_empty() && on_disk == expected => true,
+            on_disk => {
+                // Logged with the lock waits it explains.
+                const TARGET: &str = "cargo::compiler::locking";
+                if tracing::enabled!(target: TARGET, tracing::Level::TRACE) {
+                    tracing::trace!(
+                        target: TARGET,
+                        "fingerprint of {} is {on_disk:?}, expected {expected}: \
+                         on disk {}, expected {}",
+                        loc.display(),
+                        fs::read_to_string(loc.with_extension("json")).unwrap_or_default(),
+                        serde_json::to_string(&*fingerprint).unwrap_or_default(),
+                    );
+                }
+                false
+            }
+        }
     })
 }
 

@@ -52,6 +52,16 @@ export const copy = {
     installNote: 'Installs over <code>~/.cargo/bin/cargo</code> and keeps the rustup proxy as <code>cargo.rustup</code>. <code>cargo +nightly</code> and <code>rust-toolchain.toml</code> keep working. Run the script with <code>--uninstall</code> to put the proxy back.',
     updateNote: '<strong>Install once, stay current.</strong> At most once a day, after a command, cargo checks for a new release in the background and installs it: checksum verified, renamed into place, nothing printed. The last result is in <code>~/.cargo/.fork-update.log</code>. Set <code>CARGO_FORK_AUTO_UPDATE=0</code> to turn it off; it never runs in CI. <code>cargo self-update</code> updates right away.',
 
+    featuresTitle: 'Why switch',
+    features: [
+      ['Zero config', 'Install it and it replaces <code>cargo</code>. Projects, <code>Cargo.toml</code> and <code>rust-toolchain.toml</code> stay as they are.'],
+      ['Stop deleting <code>target</code>', 'Build output keeps to a size limit and cleans itself after builds. No cron job, no <code>cargo clean</code>.'],
+      ['Worktrees for free', 'A new worktree adds about 0.4 GB instead of 6.7 GB and builds in 5 s instead of 106 s.'],
+      ['Shared dependencies', 'Registry and git crates build once and every project reuses them, like Go\'s build cache.'],
+      ['Parallel agents', 'Fine-grained locking: builds in many worktrees run at the same time instead of queueing on one lock.'],
+      ['Always current', 'Updates itself in the background once a day, checksum verified. <code>cargo self-update</code> updates now.'],
+    ] as [string, string][],
+
     whyTitle: 'Why I built this',
     whyShort: (href: string) => `Rust is one of the most valuable languages of the AI era, but <code>target</code> became my biggest headache: a 2 TB drive was not enough. The tools I tried did not solve it, so I changed Cargo itself. <a href="${href}">Read the background</a>.`,
 
@@ -147,6 +157,16 @@ export const copy = {
     copyCommand: '复制命令', copied: '已复制', copyFailed: '复制失败，请手动选中命令复制。',
     installNote: '安装时会覆盖 <code>~/.cargo/bin/cargo</code>，并把 rustup 代理保留为 <code>cargo.rustup</code>。<code>cargo +nightly</code> 和 <code>rust-toolchain.toml</code> 照常可用。用 <code>--uninstall</code> 运行脚本可以恢复代理。',
     updateNote: '<strong>安装一次，自动更新。</strong>执行命令后，cargo 最多每天一次在后台检查新版本并安装：校验 checksum，重命名替换，不输出任何内容。最近一次的结果在 <code>~/.cargo/.fork-update.log</code>。设置 <code>CARGO_FORK_AUTO_UPDATE=0</code> 可以关闭；在 CI 中不会运行。<code>cargo self-update</code> 可以立即更新。',
+
+    featuresTitle: '为什么换',
+    features: [
+      ['零配置', '安装后直接替换 <code>cargo</code>，项目、<code>Cargo.toml</code> 和 <code>rust-toolchain.toml</code> 都不用改。'],
+      ['不用再删 <code>target</code>', '构建产物自动控制在大小限制内，构建后自行清理，不需要定时任务，也不用 <code>cargo clean</code>。'],
+      ['worktree 几乎零成本', '每个新 worktree 只多约 0.4 GB（原来 6.7 GB），5 秒编完（原来 106 秒）。'],
+      ['依赖跨项目共享', 'registry 和 git 依赖只编一次，所有项目复用，类似 Go 的构建缓存。'],
+      ['多 Agent 并行', '细粒度锁：多个 worktree 同时构建，不再排队等一把锁。'],
+      ['自动保持最新', '每天最多一次在后台更新并校验 checksum，<code>cargo self-update</code> 立即更新。'],
+    ] as [string, string][],
 
     whyTitle: '为什么做这个项目',
     whyShort: (href: string) => `Rust 是 AI 时代非常有价值的编程语言，但 <code>target</code> 成了我最头疼的问题：买了 2T 的硬盘都不够。试过的工具都没有解决，所以我直接改造了 Cargo。<a href="${href}">阅读完整背景</a>。`,

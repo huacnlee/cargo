@@ -256,6 +256,9 @@ fn compile<'gctx>(
                 // Need to link targets on both the dirty and fresh.
                 Ok(work.then(link_targets(build_runner, unit, true)?))
             };
+            // Set for a dirty shared unit: tells whether another Cargo built
+            // it while this one waited for its lock.
+            let mut reuse_check = None;
             job.before(if job.freshness().is_dirty() {
                 let work = if unit.mode.is_doc() || unit.mode.is_doc_scrape() {
                     rustdoc(build_runner, unit)?
@@ -269,6 +272,9 @@ fn compile<'gctx>(
                     Some(built_elsewhere)
                         if lock.is_some() && build_runner.files().is_shared_unit(unit) =>
                     {
+                        let built_elsewhere: Arc<dyn Fn() -> bool + Send + Sync> =
+                            Arc::new(built_elsewhere);
+                        reuse_check = Some(Arc::clone(&built_elsewhere));
                         let fresh = fresh_work(build_runner)?;
                         Work::new(move |state| {
                             if built_elsewhere() {
@@ -296,7 +302,13 @@ fn compile<'gctx>(
                     // We will hold this shared lock for the remainder of compilation to prevent
                     // other cargo from re-compiling while we are still using the unit.
                     build_runner.lock_manager.unlock(&lock)?;
-                    job.before(prebuild_lock_exclusive(lock.clone()));
+                    let fingerprint = build_runner.files().fingerprint_file_path(unit, "");
+                    job.before(match reuse_check {
+                        Some(built_elsewhere) => {
+                            prebuild_lock_or_reuse(lock.clone(), built_elsewhere, fingerprint)
+                        }
+                        None => prebuild_lock_exclusive(lock.clone(), fingerprint),
+                    });
                     job.after(downgrade_lock_to_shared(lock));
                 }
             }
@@ -696,9 +708,28 @@ fn verbose_if_simple_exit_code(err: Error) -> Error {
     }
 }
 
-fn prebuild_lock_exclusive(lock: LockKey) -> Work {
+/// Takes the exclusive lock on a dirty unit, then clears its stale
+/// `fingerprint` (see [`fingerprint::clear_fingerprint`]).
+fn prebuild_lock_exclusive(lock: LockKey, fingerprint: PathBuf) -> Work {
     Work::new(move |state| {
         state.lock_exclusive(&lock)?;
+        fingerprint::clear_fingerprint(&fingerprint)
+    })
+}
+
+/// Like [`prebuild_lock_exclusive`], but for a shared unit another Cargo may
+/// build first; see [`locking::LockManager::lock_or_reuse`]. The fingerprint
+/// is only cleared when this Cargo builds the unit, never while it reuses one
+/// built elsewhere.
+fn prebuild_lock_or_reuse(
+    lock: LockKey,
+    built_elsewhere: Arc<dyn Fn() -> bool + Send + Sync>,
+    fingerprint: PathBuf,
+) -> Work {
+    Work::new(move |state| {
+        if state.lock_or_reuse(&lock, &*built_elsewhere)? {
+            fingerprint::clear_fingerprint(&fingerprint)?;
+        }
         Ok(())
     })
 }

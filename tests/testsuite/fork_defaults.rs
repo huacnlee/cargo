@@ -491,3 +491,123 @@ fn self_update_needs_a_release_build() {
 "#]])
         .run();
 }
+
+/// Cargos build the same two shared registry crates in opposite orders.
+/// Each holds a shared lock on the crate it built until it exits, so neither
+/// may block on an exclusive lock for the other's crate: that deadlocked.
+#[cargo_test]
+fn parallel_builds_of_shared_deps_do_not_deadlock() {
+    use std::process::Child;
+    use std::time::{Duration, Instant};
+
+    for name in ["a", "b"] {
+        Package::new(name, "1.0.0")
+            .file("src/lib.rs", "")
+            // Keeps each Cargo busy long enough for the other to plan
+            // this crate as dirty too.
+            .file(
+                "build.rs",
+                "fn main() { std::thread::sleep(std::time::Duration::from_secs(2)); }",
+            )
+            .publish();
+    }
+    // `first` is built first: more units depend on it.
+    let project_with = |dir: &str, first: &str| {
+        project()
+            .at(dir)
+            .file(
+                "Cargo.toml",
+                &format!(
+                    r#"
+                    [package]
+                    name = "{dir}"
+                    version = "0.1.0"
+                    edition = "2015"
+
+                    [dependencies]
+                    a = "1.0"
+                    b = "1.0"
+                    up1 = {{ path = "up1" }}
+                    up2 = {{ path = "up2" }}
+                    "#
+                ),
+            )
+            .file("src/lib.rs", "")
+            .file(
+                "up1/Cargo.toml",
+                &format!(
+                    "[package]\nname = \"up1\"\nversion = \"0.1.0\"\nedition = \"2015\"\n\
+                     [dependencies]\n{first} = \"1.0\"\n"
+                ),
+            )
+            .file("up1/src/lib.rs", "")
+            .file(
+                "up2/Cargo.toml",
+                &format!(
+                    "[package]\nname = \"up2\"\nversion = \"0.1.0\"\nedition = \"2015\"\n\
+                     [dependencies]\nup1 = {{ path = \"../up1\" }}\n"
+                ),
+            )
+            .file("up2/src/lib.rs", "")
+            .build()
+    };
+    let one = project_with("one", "a");
+    let two = project_with("two", "b");
+    let three = project_with("three", "a");
+    for p in [&one, &two, &three] {
+        fork_cargo(p, "fetch").run();
+    }
+
+    let log = |p: &Project| p.root().join("build.log");
+    let spawn = |p: &Project| -> Child {
+        let mut cmd = fork_cargo(p, "build -j1").build_command();
+        cmd.env("CARGO_LOG", "cargo::compiler::locking=trace")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(log(p)).unwrap());
+        cmd.spawn().unwrap()
+    };
+    let projects = [&one, &two, &three];
+    let mut children = projects.map(spawn);
+    // A deadlock hangs forever. Loaded CI machines need far more than the
+    // ~10s these builds take on an idle one.
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut done = [false; 3];
+    while !done.iter().all(|d| *d) {
+        if Instant::now() > deadline {
+            for c in &mut children {
+                let _ = c.kill();
+            }
+            for p in projects {
+                let log = std::fs::read_to_string(log(p)).unwrap_or_default();
+                // The first fingerprint mismatch per unit tells why a Cargo
+                // never reuses what another one built.
+                let mut seen = cargo_util::collections::HashSet::default();
+                eprintln!("--- {} (fingerprint mismatches) ---", p.root().display());
+                for line in log.lines() {
+                    let Some((_, rest)) = line.split_once("fingerprint of ") else {
+                        continue;
+                    };
+                    let unit = rest.split(" is ").next().unwrap_or_default();
+                    if seen.insert(unit.to_owned()) {
+                        eprintln!("{line}");
+                    }
+                }
+                let tail: Vec<_> = log.lines().rev().take(10).collect();
+                eprintln!("--- {} (last lines) ---", p.root().display());
+                for line in tail.into_iter().rev() {
+                    eprintln!("{line}");
+                }
+            }
+            panic!("parallel builds sharing the build-dir deadlocked");
+        }
+        for (child, done) in children.iter_mut().zip(&mut done) {
+            if !*done {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(status.success(), "build failed: {status}");
+                    *done = true;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

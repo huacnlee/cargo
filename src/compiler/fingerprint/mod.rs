@@ -546,7 +546,13 @@ pub fn prepare_target(
     // But the executable is corrupt and needs to be rebuilt. Clearing the
     // fingerprint at step 3 ensures that Cargo never mistakes a partially
     // written output as up-to-date.
-    if loc.exists() {
+    //
+    // With fine-grained locking the unit's lock is not held exclusively yet,
+    // and another Cargo sharing the build-dir may have just built the unit
+    // and written this very file. Clearing it now would make every Cargo
+    // think the unit is still unbuilt, so the compile job clears it once it
+    // holds the exclusive lock instead; see `clear_fingerprint`.
+    if loc.exists() && !bcx.gctx.cli_unstable().fine_grain_locking {
         // Truncate instead of delete so that compare_old_fingerprint will
         // still log the reason for the fingerprint failure instead of just
         // reporting "failed to read fingerprint" during the next build if
@@ -1991,6 +1997,16 @@ fn local_fingerprints_deps(
     local
 }
 
+/// Clears the fingerprint of `unit` as [`prepare_target`] does without
+/// fine-grained locking. Call it only with the unit's exclusive lock held,
+/// right before building it.
+pub fn clear_fingerprint(loc: &Path) -> CargoResult<()> {
+    if loc.exists() {
+        paths::write(loc, b"")?;
+    }
+    Ok(())
+}
+
 /// Returns a check, to run once the dependencies of `unit` are built, of
 /// whether another Cargo has built it into a shared build-dir with the same
 /// inputs since this one found it dirty: the fingerprint on disk is then the
@@ -2006,9 +2022,25 @@ pub fn built_elsewhere(
     let fingerprint = Arc::clone(build_runner.fingerprints.get(unit)?);
     Some(move || {
         // Dependencies feed this fingerprint, so it is only final now.
-        fs::read_to_string(&loc).is_ok_and(|on_disk| {
-            !on_disk.is_empty() && on_disk == util::to_hex(fingerprint.hash_u64())
-        })
+        let expected = util::to_hex(fingerprint.hash_u64());
+        match fs::read_to_string(&loc) {
+            Ok(on_disk) if !on_disk.is_empty() && on_disk == expected => true,
+            on_disk => {
+                // Logged with the lock waits it explains.
+                const TARGET: &str = "cargo::compiler::locking";
+                if tracing::enabled!(target: TARGET, tracing::Level::TRACE) {
+                    tracing::trace!(
+                        target: TARGET,
+                        "fingerprint of {} is {on_disk:?}, expected {expected}: \
+                         on disk {}, expected {}",
+                        loc.display(),
+                        fs::read_to_string(loc.with_extension("json")).unwrap_or_default(),
+                        serde_json::to_string(&*fingerprint).unwrap_or_default(),
+                    );
+                }
+                false
+            }
+        }
     })
 }
 

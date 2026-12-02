@@ -65,6 +65,13 @@ const copyIcon = '\u{F018F}';
     <Sponsor language={language} />
   </div>
 
+  <section id="features">
+    <h2>{t.featuresTitle}</h2>
+    <ul class="features">
+      {t.features.map(([title, body]) => <li><h3 set:html={title} /><p set:html={body} /></li>)}
+    </ul>
+  </section>
+
   <section id="why">
     <h2>{t.whyTitle}</h2>
     <p class="section-desc" set:html={t.whyShort(asset(root + 'why/'))} />

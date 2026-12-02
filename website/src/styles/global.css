@@ -210,6 +210,14 @@ section > h2 + .proof { margin-top: 16px; }
 .mini .track { height: 10px; }
 .mini .val { height: 10px; font-size: 12px; color: var(--color-text-secondary); font-weight: 400; }
 
+/* Selling points. */
+.features { list-style: none; padding: 0; margin: 16px 0 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.features li { background: var(--color-surface); box-shadow: 0 0 0 1px var(--t-ring); padding: 16px 18px; }
+.features h3 { font-size: 15px; margin: 0 0 6px; }
+.features h3 code { background: none; padding: 0; font-size: inherit; color: var(--color-brand); }
+.features p { margin: 0; font-size: 14px; line-height: 1.6; color: var(--color-text-secondary); text-wrap: pretty; }
+@media (max-width: 720px) { .features { grid-template-columns: 1fr; } }
+
 /* Growth charts: cumulative cost after each worktree. */
 .growth { display: grid; grid-template-columns: 1fr 1fr; gap: 32px 40px; margin-top: 8px; }
 .growth h3 { font-size: 1.05rem; margin-bottom: 12px; }

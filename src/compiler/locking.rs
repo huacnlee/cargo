@@ -124,7 +124,7 @@ impl LockManager {
         let Some(lock) = locks.get(key) else {
             bail!("lock was not found in lock manager: {key}");
         };
-        flock::lock_shared(lock.file())?;
+        flock::downgrade_to_shared(lock.file())?;
         Ok(())
     }
 

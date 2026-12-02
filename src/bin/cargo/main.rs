@@ -481,25 +481,25 @@ fn pin_rustup_toolchain() {
     // (older install.ps1 overwrote rustup.exe through the cargo.exe link), it
     // would ask `rustup` again, starting processes without end.
     const PIN_GUARD: &str = "__CARGO_FORK_PINNING_TOOLCHAIN";
-    let toolchain = std::env::var_os("RUSTUP_TOOLCHAIN");
-    let has_home = std::env::var_os("RUSTUP_HOME").is_some();
-    // Both set: run through a rustup proxy, or set up like one.
-    if (toolchain.is_some() && has_home)
-        || std::env::var_os("RUSTC").is_some()
-        || std::env::var_os(PIN_GUARD).is_some()
-    {
+    if std::env::var_os("RUSTC").is_some() || std::env::var_os(PIN_GUARD).is_some() {
         return;
     }
-    // Like the proxy, set the full toolchain name and `RUSTUP_HOME`: Cargo
-    // keys its cache of `rustc -vV` on them. A user's `RUSTUP_TOOLCHAIN=1.99.1`
-    // alone names no toolchain directory, so Cargo would run the `rustc`
-    // proxy, cache what one toolchain answered under a key that is the same
-    // for every toolchain, and give the next toolchain's build the units of
-    // the previous one (E0514). An absolute path is already exact.
-    if !toolchain
+    let toolchain = std::env::var_os("RUSTUP_TOOLCHAIN");
+    let rustup_home_env = std::env::var_os("RUSTUP_HOME").filter(|h| !h.is_empty());
+    let rustup_home = rustup_home_env
         .as_deref()
-        .is_some_and(|t| std::path::Path::new(t).is_absolute())
-    {
+        .map(PathBuf::from)
+        .or_else(|| home::rustup_home().ok());
+    // Like the proxy, set the full toolchain name and `RUSTUP_HOME`: Cargo
+    // keys its cache of `rustc -vV` on them and looks up `toolchains/<name>`
+    // to bypass the `rustc` proxy. A short name like `RUSTUP_TOOLCHAIN=1.99.1`
+    // names no toolchain directory even when `RUSTUP_HOME` is already set, so
+    // only skip querying `rustup` when `RUSTUP_TOOLCHAIN` is an absolute path
+    // or an existing directory under `RUSTUP_HOME/toolchains`.
+    let already_pinned = toolchain
+        .as_deref()
+        .is_some_and(|t| is_pinned_toolchain(t, rustup_home.as_deref()));
+    if !already_pinned {
         let Ok(out) = std::process::Command::new("rustup")
             .args(["show", "active-toolchain"])
             .env(PIN_GUARD, "1")
@@ -515,10 +515,30 @@ fn pin_rustup_toolchain() {
         // SAFETY: single-threaded, before anything reads the environment.
         unsafe { std::env::set_var("RUSTUP_TOOLCHAIN", name) };
     }
-    if !has_home {
-        if let Ok(home) = home::rustup_home() {
+    if rustup_home_env.is_none() {
+        if let Some(home) = rustup_home {
             // SAFETY: as above.
             unsafe { std::env::set_var("RUSTUP_HOME", home) };
         }
     }
+}
+
+fn is_pinned_toolchain(toolchain: &OsStr, rustup_home: Option<&Path>) -> bool {
+    let path = Path::new(toolchain);
+    if path.is_absolute() {
+        return true;
+    }
+    let Some(home) = rustup_home else {
+        return false;
+    };
+    let Some(name) = toolchain.to_str() else {
+        return false;
+    };
+    if name.contains(['/', '\\']) {
+        return false;
+    }
+    let mut components = path.components();
+    let is_single_name = matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none();
+    is_single_name && home.join("toolchains").join(name).is_dir()
 }

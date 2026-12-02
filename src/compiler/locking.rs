@@ -11,8 +11,10 @@ use anyhow::bail;
 use cargo_util::collections::HashMap;
 use std::{
     fmt::{Display, Formatter},
+    fs::TryLockError,
     path::PathBuf,
     sync::RwLock,
+    time::Duration,
 };
 use tracing::instrument;
 
@@ -70,6 +72,49 @@ impl LockManager {
         }
 
         Ok(())
+    }
+
+    /// Takes an exclusive lock on `key` to build its unit, unless another
+    /// Cargo builds it first.
+    ///
+    /// Returns `true` when this Cargo holds the exclusive lock and must build
+    /// the unit, `false` when it holds a shared lock on a unit that
+    /// `built_elsewhere` reports as already built.
+    ///
+    /// Every Cargo holds shared locks on the units it built or found fresh
+    /// until it exits. Blocking on an exclusive lock while holding those
+    /// shared locks deadlocks two Cargos that wait for each other's units.
+    /// So this never blocks on an exclusive lock: when one is not available
+    /// right away it waits for a shared lock instead, which only waits for a
+    /// Cargo that is building the unit right now, and that never waits on
+    /// another lock. Once the unit is built elsewhere it is reused. If it is
+    /// still not built (only readers hold it), this retries with a backoff.
+    #[instrument(skip(self, built_elsewhere))]
+    pub fn lock_or_reuse(
+        &self,
+        key: &LockKey,
+        built_elsewhere: &dyn Fn() -> bool,
+    ) -> CargoResult<bool> {
+        let locks = self.locks.read().unwrap();
+        let Some(lock) = locks.get(key) else {
+            bail!("lock was not found in lock manager: {key}");
+        };
+        let file = lock.file();
+        let mut backoff = Duration::from_millis(10);
+        loop {
+            match flock::try_lock_exclusive(file) {
+                Ok(()) => return Ok(true),
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(e)) => return Err(e.into()),
+            }
+            flock::lock_shared(file)?;
+            if built_elsewhere() {
+                return Ok(false);
+            }
+            flock::unlock(file)?;
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(Duration::from_secs(1));
+        }
     }
 
     /// Upgrades an existing exclusive lock into a shared lock.

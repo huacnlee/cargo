@@ -162,6 +162,14 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
         self.lock_manager.lock(lock)
     }
 
+    pub fn lock_or_reuse(
+        &self,
+        lock: &LockKey,
+        built_elsewhere: &dyn Fn() -> bool,
+    ) -> CargoResult<bool> {
+        self.lock_manager.lock_or_reuse(lock, built_elsewhere)
+    }
+
     pub fn downgrade_to_shared(&self, lock: &LockKey) -> CargoResult<()> {
         self.lock_manager.downgrade_to_shared(lock)
     }

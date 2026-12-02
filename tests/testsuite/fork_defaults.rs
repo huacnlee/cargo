@@ -558,21 +558,32 @@ fn parallel_builds_of_shared_deps_do_not_deadlock() {
         fork_cargo(p, "fetch").run();
     }
 
+    let log = |p: &Project| p.root().join("build.log");
     let spawn = |p: &Project| -> Child {
-        fork_cargo(p, "build -j1")
-            .build_command()
+        let mut cmd = fork_cargo(p, "build -j1").build_command();
+        cmd.env("CARGO_LOG", "cargo::compiler::locking=trace")
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap()
+            .stderr(std::fs::File::create(log(p)).unwrap());
+        cmd.spawn().unwrap()
     };
-    let mut children = [spawn(&one), spawn(&two), spawn(&three)];
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let projects = [&one, &two, &three];
+    let mut children = projects.map(spawn);
+    // A deadlock hangs forever. Loaded CI machines need far more than the
+    // ~10s these builds take on an idle one.
+    let deadline = Instant::now() + Duration::from_secs(180);
     let mut done = [false; 3];
     while !done.iter().all(|d| *d) {
         if Instant::now() > deadline {
             for c in &mut children {
                 let _ = c.kill();
+            }
+            for p in projects {
+                let log = std::fs::read_to_string(log(p)).unwrap_or_default();
+                let tail: Vec<_> = log.lines().rev().take(40).collect();
+                eprintln!("--- {} (last lines) ---", p.root().display());
+                for line in tail.into_iter().rev() {
+                    eprintln!("{line}");
+                }
             }
             panic!("parallel builds sharing the build-dir deadlocked");
         }

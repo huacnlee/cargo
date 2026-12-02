@@ -47,6 +47,7 @@ impl LockManager {
 
         let mut locks = self.locks.write().unwrap();
         if let Some(lock) = locks.get_mut(&key) {
+            tracing::trace!("waiting for a shared lock on {key}");
             flock::lock_shared(lock.file())?;
         } else {
             let fs = Filesystem::new(key.0.clone());
@@ -66,6 +67,7 @@ impl LockManager {
     pub fn lock(&self, key: &LockKey) -> CargoResult<()> {
         let locks = self.locks.read().unwrap();
         if let Some(lock) = locks.get(&key) {
+            tracing::trace!("waiting for an exclusive lock on {key}");
             flock::lock_exclusive(lock.file())?;
         } else {
             bail!("lock was not found in lock manager: {key}");
@@ -103,15 +105,21 @@ impl LockManager {
         let mut backoff = Duration::from_millis(10);
         loop {
             match flock::try_lock_exclusive(file) {
-                Ok(()) => return Ok(true),
+                Ok(()) => {
+                    tracing::trace!("building {key}");
+                    return Ok(true);
+                }
                 Err(TryLockError::WouldBlock) => {}
                 Err(TryLockError::Error(e)) => return Err(e.into()),
             }
+            tracing::trace!("{key} is busy, waiting for a shared lock");
             flock::lock_shared(file)?;
             if built_elsewhere() {
+                tracing::trace!("reusing {key}");
                 return Ok(false);
             }
             flock::unlock(file)?;
+            tracing::trace!("{key} is locked but not built yet, retrying in {backoff:?}");
             std::thread::sleep(backoff);
             backoff = (backoff * 2).min(Duration::from_secs(1));
         }

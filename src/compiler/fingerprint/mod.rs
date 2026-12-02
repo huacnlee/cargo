@@ -546,7 +546,13 @@ pub fn prepare_target(
     // But the executable is corrupt and needs to be rebuilt. Clearing the
     // fingerprint at step 3 ensures that Cargo never mistakes a partially
     // written output as up-to-date.
-    if loc.exists() {
+    //
+    // With fine-grained locking the unit's lock is not held exclusively yet,
+    // and another Cargo sharing the build-dir may have just built the unit
+    // and written this very file. Clearing it now would make every Cargo
+    // think the unit is still unbuilt, so the compile job clears it once it
+    // holds the exclusive lock instead; see `clear_fingerprint`.
+    if loc.exists() && !bcx.gctx.cli_unstable().fine_grain_locking {
         // Truncate instead of delete so that compare_old_fingerprint will
         // still log the reason for the fingerprint failure instead of just
         // reporting "failed to read fingerprint" during the next build if
@@ -1989,6 +1995,16 @@ fn local_fingerprints_deps(
     );
 
     local
+}
+
+/// Clears the fingerprint of `unit` as [`prepare_target`] does without
+/// fine-grained locking. Call it only with the unit's exclusive lock held,
+/// right before building it.
+pub fn clear_fingerprint(loc: &Path) -> CargoResult<()> {
+    if loc.exists() {
+        paths::write(loc, b"")?;
+    }
+    Ok(())
 }
 
 /// Returns a check, to run once the dependencies of `unit` are built, of

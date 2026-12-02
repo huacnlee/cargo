@@ -302,11 +302,12 @@ fn compile<'gctx>(
                     // We will hold this shared lock for the remainder of compilation to prevent
                     // other cargo from re-compiling while we are still using the unit.
                     build_runner.lock_manager.unlock(&lock)?;
+                    let fingerprint = build_runner.files().fingerprint_file_path(unit, "");
                     job.before(match reuse_check {
                         Some(built_elsewhere) => {
-                            prebuild_lock_or_reuse(lock.clone(), built_elsewhere)
+                            prebuild_lock_or_reuse(lock.clone(), built_elsewhere, fingerprint)
                         }
-                        None => prebuild_lock_exclusive(lock.clone()),
+                        None => prebuild_lock_exclusive(lock.clone(), fingerprint),
                     });
                     job.after(downgrade_lock_to_shared(lock));
                 }
@@ -707,21 +708,28 @@ fn verbose_if_simple_exit_code(err: Error) -> Error {
     }
 }
 
-fn prebuild_lock_exclusive(lock: LockKey) -> Work {
+/// Takes the exclusive lock on a dirty unit, then clears its stale
+/// `fingerprint` (see [`fingerprint::clear_fingerprint`]).
+fn prebuild_lock_exclusive(lock: LockKey, fingerprint: PathBuf) -> Work {
     Work::new(move |state| {
         state.lock_exclusive(&lock)?;
-        Ok(())
+        fingerprint::clear_fingerprint(&fingerprint)
     })
 }
 
 /// Like [`prebuild_lock_exclusive`], but for a shared unit another Cargo may
-/// build first; see [`locking::LockManager::lock_or_reuse`].
+/// build first; see [`locking::LockManager::lock_or_reuse`]. The fingerprint
+/// is only cleared when this Cargo builds the unit, never while it reuses one
+/// built elsewhere.
 fn prebuild_lock_or_reuse(
     lock: LockKey,
     built_elsewhere: Arc<dyn Fn() -> bool + Send + Sync>,
+    fingerprint: PathBuf,
 ) -> Work {
     Work::new(move |state| {
-        state.lock_or_reuse(&lock, &*built_elsewhere)?;
+        if state.lock_or_reuse(&lock, &*built_elsewhere)? {
+            fingerprint::clear_fingerprint(&fingerprint)?;
+        }
         Ok(())
     })
 }

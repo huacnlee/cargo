@@ -581,7 +581,7 @@ fn parallel_builds_of_shared_deps_do_not_deadlock() {
                 let log = std::fs::read_to_string(log(p)).unwrap_or_default();
                 // The first fingerprint mismatch per unit tells why a Cargo
                 // never reuses what another one built.
-                let mut seen = cargo_util::collections::HashSet::new();
+                let mut seen = cargo_util::collections::HashSet::default();
                 eprintln!("--- {} (fingerprint mismatches) ---", p.root().display());
                 for line in log.lines() {
                     let Some((_, rest)) = line.split_once("fingerprint of ") else {

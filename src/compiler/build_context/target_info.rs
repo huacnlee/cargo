@@ -155,13 +155,6 @@ impl FileType {
             should_replace_hyphens: true,
         }
     }
-
-    pub fn output_prefix_suffix(&self, target: &Target) -> (String, String) {
-        (
-            format!("{}{}-", self.prefix, target.crate_name()),
-            self.suffix.clone(),
-        )
-    }
 }
 
 impl TargetInfo {
@@ -478,7 +471,7 @@ impl TargetInfo {
             }
         }
 
-        if target_tuple.starts_with("wasm32-") && crate_type == CrateType::Bin && suffix == ".js" {
+        if target_tuple.starts_with("wasm") && crate_type == CrateType::Bin && suffix == ".js" {
             // emscripten binaries generate a .js file, which loads a .wasm
             // file.
             ret.push(FileType {

@@ -55,6 +55,12 @@ struct RustupEnvironment {
 
 /// Creates an executable which prints a message and then runs the *real* rustc.
 fn real_rustc_wrapper(bin_dir: &Path, message: &str) -> PathBuf {
+    rustc_wrapper(bin_dir, message, None)
+}
+
+/// Like [`real_rustc_wrapper`], with `version_line` added to `rustc -vV`, so
+/// that Cargo sees a compiler of its own.
+fn rustc_wrapper(bin_dir: &Path, message: &str, version_line: Option<&str>) -> PathBuf {
     let real_rustc = cargo_util::paths::resolve_executable("rustc".as_ref()).unwrap();
     // The toolchain rustc needs to call the real rustc. In order to do that,
     // it needs to restore or clear the RUSTUP environment variables so that
@@ -87,12 +93,19 @@ fn real_rustc_wrapper(bin_dir: &Path, message: &str) -> PathBuf {
         &format!(
             r#"
                 eprintln!("{message}");
-                let r = std::process::Command::new(env!("CARGO_RUSTUP_TEST_real_rustc"))
-                    .args(std::env::args_os().skip(1))
+                let mut cmd = std::process::Command::new(env!("CARGO_RUSTUP_TEST_real_rustc"));
+                cmd.args(std::env::args_os().skip(1))
                     {rustup_toolchain_source_setup}
                     {rustup_toolchain_setup}
-                    {rustup_home_setup}
-                    .status();
+                    {rustup_home_setup};
+                let version_line: Option<&str> = {version_line:?};
+                if let (Some(line), true) = (version_line, std::env::args().skip(1).eq(["-vV"])) {{
+                    let out = cmd.output().unwrap();
+                    print!("{{}}", String::from_utf8(out.stdout).unwrap());
+                    println!("{{line}}");
+                    std::process::exit(out.status.code().unwrap_or(2));
+                }}
+                let r = cmd.status();
                 std::process::exit(r.unwrap().code().unwrap_or(2));
             "#
         ),
@@ -233,7 +246,7 @@ fn typical_rustup() {
         .with_stderr_data(str![[r#"
 [CHECKING] foo v0.0.1 ([ROOT]/foo)
 real rustc running
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -250,7 +263,7 @@ real rustc running
         .with_stderr_data(str![[r#"
 [CHECKING] foo v0.0.1 ([ROOT]/foo)
 real rustc running
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -280,7 +293,7 @@ fn absolute_toolchain_path_bypasses_proxy() {
         .with_stderr_data(str![[r#"
 [CHECKING] foo v0.0.1 ([ROOT]/foo)
 custom toolchain rustc running
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -316,7 +329,7 @@ fn relative_toolchain_path_uses_proxy() {
 [CHECKING] foo v0.0.1 ([ROOT]/foo)
 `[..]rustc[EXE]` proxy running
 real rustc running
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -342,7 +355,7 @@ fn missing_absolute_toolchain_uses_proxy() {
 [CHECKING] foo v0.0.1 ([ROOT]/foo)
 `[..]rustc[EXE]` proxy running
 real rustc running
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -412,7 +425,7 @@ fn custom_calls_other_cargo() {
 custom command running
 [CHECKING] foo v0.0.1 ([ROOT]/foo)
 custom toolchain rustc running
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -596,4 +609,88 @@ fn cargo_install_with_toolchain_source(source: Option<&str>, stderr: impl snapbo
         .with_stderr_data(stderr)
         .run();
     assert_has_installed_exe(cargo_home(), "foo");
+}
+
+/// This fork replaces the rustup `cargo` proxy, so rustup no longer sets
+/// `RUSTUP_HOME` and the full toolchain name for it. Users switch toolchains
+/// with a short name in `RUSTUP_TOOLCHAIN` (`1.99.1` for
+/// `1.99.1-x86_64-pc-windows-msvc`). Cargo must still tell the toolchains
+/// apart instead of reusing what it learned about the previous one, and with
+/// it the units that one built.
+#[cargo_test]
+fn fork_short_toolchain_name_without_rustup_home() {
+    let rustup_home = home().join(".rustup");
+    for name in ["a", "b"] {
+        let bin = rustup_home
+            .join("toolchains")
+            .join(format!("{name}-test-host"))
+            .join("bin");
+        bin.mkdir_p();
+        let id = format!("test-toolchain: {name}");
+        rustc_wrapper(&bin, &format!("rustc {name} running"), Some(&id));
+    }
+
+    // `rustc` and `rustup` proxies resolving a short name the way rustup does.
+    let cargo_bin = home().join(".cargo").join("bin");
+    cargo_bin.mkdir_p();
+    let proxy = make_exe(
+        &cargo_bin,
+        "rustc",
+        r#"
+            let mut args = std::env::args_os();
+            let stem = std::path::PathBuf::from(args.next().unwrap())
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let home = std::env::var_os("RUSTUP_HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| env!("CARGO_RUSTUP_TEST_rustup_home").into());
+            let short = std::env::var("RUSTUP_TOOLCHAIN").expect("RUSTUP_TOOLCHAIN");
+            let full = if home.join("toolchains").join(&short).exists() {
+                short.clone()
+            } else {
+                format!("{short}-test-host")
+            };
+            let args: Vec<_> = args.collect();
+            if stem == "rustup" {
+                assert_eq!(args, ["show", "active-toolchain"]);
+                println!("{full} (overridden by environment variable RUSTUP_TOOLCHAIN)");
+                return;
+            }
+            assert_eq!(stem, "rustc");
+            let rustc = home.join("toolchains").join(&full).join("bin").join("rustc");
+            let r = std::process::Command::new(rustc).args(args).status();
+            std::process::exit(r.unwrap().code().unwrap_or(2));
+        "#,
+        &[("CARGO_RUSTUP_TEST_rustup_home", rustup_home.clone())],
+    );
+    fs::hard_link(
+        &proxy,
+        cargo_bin.join("rustup").with_extension(EXE_EXTENSION),
+    )
+    .unwrap();
+
+    let p = project().file("src/lib.rs", "").build();
+    let path = prepend_path(&cargo_bin);
+    let check = |toolchain: &str| {
+        let mut execs = p.cargo("check");
+        execs
+            .env_remove("__CARGO_FORK_DEFAULTS_OPT_OUT")
+            .env_remove("RUSTUP_HOME")
+            .env("RUSTUP_TOOLCHAIN", toolchain)
+            .env("PATH", &path);
+        execs
+    };
+    check("a")
+        .with_stderr_contains("[CHECKING] foo v0.0.1 ([ROOT]/foo)")
+        .with_stderr_contains("rustc a running")
+        .with_stderr_does_not_contain("rustc b running")
+        .run();
+    check("b")
+        .with_stderr_contains("[CHECKING] foo v0.0.1 ([ROOT]/foo)")
+        .with_stderr_contains("rustc b running")
+        .with_stderr_does_not_contain("rustc a running")
+        .run();
 }

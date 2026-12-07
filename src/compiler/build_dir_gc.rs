@@ -236,8 +236,7 @@ pub fn run(build_runner: &BuildRunner<'_, '_>, build_start: SystemTime) {
 fn run_inner(build_runner: &BuildRunner<'_, '_>, build_start: SystemTime) -> CargoResult<()> {
     build_runner.lock_manager.release_gc_locks();
     let gctx = build_runner.bcx.gctx;
-    // The old layout mixes the files of all units in shared directories.
-    if !gctx.cli_unstable().build_dir_new_layout || features::is_fork_defaults_opt_out() {
+    if features::is_fork_defaults_opt_out() {
         return Ok(());
     }
     let Some(settings) = GcSettings::from_config(build_runner)? else {

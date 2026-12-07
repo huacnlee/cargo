@@ -1,5 +1,8 @@
 //! Tests for the `cargo fix` command.
 
+use std::fs;
+use std::path::Path;
+
 use crate::prelude::*;
 use crate::utils::tools;
 use cargo::workspace::Edition;
@@ -107,7 +110,7 @@ fn fix_path_deps() {
 [FIXED] bar/src/lib.rs (1 fix)
 [CHECKING] foo v0.1.0 ([ROOT]/foo)
 [FIXED] src/lib.rs (1 fix)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]]
             .unordered(),
@@ -183,7 +186,7 @@ fn prepare_for_2018() {
 [CHECKING] foo v0.0.1 ([ROOT]/foo)
 [MIGRATING] src/lib.rs from 2015 edition to 2018
 [FIXED] src/lib.rs (2 fixes)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .with_stdout_data("")
@@ -239,7 +242,7 @@ fn fix_tests_with_edition() {
 [CHECKING] foo v0.1.0 ([ROOT]/foo)
 [MIGRATING] src/lib.rs from 2018 edition to 2021
 [FIXED] src/lib.rs (1 fix)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .with_stdout_data("")
@@ -285,7 +288,7 @@ fn fix_tests_with_edition_idioms() {
         .with_stderr_data(str![[r#"
 [CHECKING] foo v0.1.0 ([ROOT]/foo)
 [FIXED] src/lib.rs (1 fix)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .with_stdout_data("")
@@ -319,7 +322,7 @@ fn local_paths() {
 [CHECKING] foo v0.0.1 ([ROOT]/foo)
 [MIGRATING] src/lib.rs from 2015 edition to 2018
 [FIXED] src/lib.rs (1 fix)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .with_stdout_data("")
@@ -370,7 +373,7 @@ fn upgrade_extern_crate() {
 [CHECKING] bar v0.1.0 ([ROOT]/foo/bar)
 [CHECKING] foo v0.1.0 ([ROOT]/foo)
 [FIXED] src/lib.rs (1 fix)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .with_stdout_data("")
@@ -405,7 +408,7 @@ fn specify_rustflags() {
 [CHECKING] foo v0.0.1 ([ROOT]/foo)
 [MIGRATING] src/lib.rs from 2015 edition to 2018
 [FIXED] src/lib.rs (1 fix)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .with_stdout_data("")
@@ -419,7 +422,7 @@ fn no_changes_necessary() {
     p.cargo("fix --allow-no-vcs")
         .with_stderr_data(str![[r#"
 [CHECKING] foo v0.0.1 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .with_stdout_data("")
@@ -445,7 +448,7 @@ fn fixes_extra_mut() {
         .with_stderr_data(str![[r#"
 [CHECKING] foo v0.0.1 ([ROOT]/foo)
 [FIXED] src/lib.rs (1 fix)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .with_stdout_data("")
@@ -472,7 +475,7 @@ fn fixes_two_missing_ampersands() {
         .with_stderr_data(str![[r#"
 [CHECKING] foo v0.0.1 ([ROOT]/foo)
 [FIXED] src/lib.rs (2 fixes)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .with_stdout_data("")
@@ -498,7 +501,7 @@ fn tricky() {
         .with_stderr_data(str![[r#"
 [CHECKING] foo v0.0.1 ([ROOT]/foo)
 [FIXED] src/lib.rs (2 fixes)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .with_stdout_data("")
@@ -599,7 +602,7 @@ fn fix_two_files() {
 [CHECKING] foo v0.0.1 ([ROOT]/foo)
 [FIXED] src/bar.rs (1 fix)
 [FIXED] src/lib.rs (1 fix)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]]
             .unordered(),
@@ -649,7 +652,7 @@ fn fixes_missing_ampersand() {
 [FIXED] src/main.rs (1 fix)
 [FIXED] examples/foo.rs (1 fix)
 [FIXED] tests/a.rs (1 fix)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 ...
 "#]]
             .unordered(),
@@ -805,6 +808,187 @@ fn does_not_warn_about_dirty_ignored_files() {
 }
 
 #[cargo_test]
+fn errors_about_staged_and_dirty_files() {
+    let (p, repo) = git::new_repo("foo", |p| {
+        p.file("src/lib.rs", "")
+            .file("src/deleted.rs", "")
+            .file("src/dirty.rs", "")
+            .file("src/renamed.rs", "// renamed")
+            .file("src/staged.rs", "")
+            .file("src/staged_deleted.rs", "")
+            .file("src/staged_then_dirty.rs", "")
+    });
+
+    p.change_file("src/dirty.rs", "// dirty");
+    p.change_file("src/staged.rs", "// staged");
+    p.change_file("src/staged_then_dirty.rs", "// staged");
+    p.root().join("src/deleted.rs").rm_rf();
+    p.root().join("src/staged_deleted.rs").rm_rf();
+    p.root().join("src/renamed.rs").rm_rf();
+    p.change_file("src/renamed_to.rs", "// renamed");
+
+    let mut index = repo.index().unwrap();
+    index.add_path(Path::new("src/staged.rs")).unwrap();
+    index
+        .add_path(Path::new("src/staged_then_dirty.rs"))
+        .unwrap();
+    index
+        .remove_path(Path::new("src/staged_deleted.rs"))
+        .unwrap();
+    index.remove_path(Path::new("src/renamed.rs")).unwrap();
+    index.add_path(Path::new("src/renamed_to.rs")).unwrap();
+    index.write().unwrap();
+
+    p.change_file("src/staged_then_dirty.rs", "// staged then dirty");
+
+    p.cargo("fix")
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[ERROR] the working directory of this package has uncommitted changes, and `cargo fix` can potentially perform destructive changes; if you'd like to suppress this error pass `--allow-dirty`, or commit the changes to these files:
+
+  * src/deleted.rs (dirty)
+  * src/dirty.rs (dirty)
+  * src/staged_then_dirty.rs (dirty)
+  * src/renamed.rs (staged)
+  * src/renamed_to.rs (staged)
+  * src/staged.rs (staged)
+  * src/staged_deleted.rs (staged)
+
+
+
+"#]])
+        .run();
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn errors_about_typechanged_files() {
+    let p = git::new("foo", |p| p.file("src/lib.rs", "").file("src/foo.rs", ""));
+
+    p.root().join("src/foo.rs").rm_rf();
+    p.symlink("src/lib.rs", "src/foo.rs");
+
+    p.cargo("fix")
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[ERROR] the working directory of this package has uncommitted changes, and `cargo fix` can potentially perform destructive changes; if you'd like to suppress this error pass `--allow-dirty`, or commit the changes to these files:
+
+  * src/foo.rs (dirty)
+
+
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn errors_about_untracked_files_and_dirs() {
+    let (p, repo) = git::new_repo("foo", |p| {
+        p.file("src/lib.rs", "").file(".gitignore", "*.log\n")
+    });
+
+    // Not respected
+    let mut config = repo.config().unwrap();
+    config.set_str("status.showUntrackedFiles", "no").unwrap();
+
+    p.change_file("src/new.rs", "");
+    p.change_file("deep/a/b/c.rs", "");
+    p.change_file("ignored_only/a.log", "");
+    fs::create_dir_all(p.root().join("empty")).unwrap();
+    git::init(&p.root().join("nested_repo"));
+    p.change_file("nested_repo/a.rs", "");
+
+    p.cargo("fix")
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[ERROR] the working directory of this package has uncommitted changes, and `cargo fix` can potentially perform destructive changes; if you'd like to suppress this error pass `--allow-dirty`, or commit the changes to these files:
+
+  * deep/ (dirty)
+  * nested_repo/ (dirty)
+  * src/new.rs (dirty)
+
+
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn errors_about_dirty_files_outside_package() {
+    let p = git::new("foo", |p| {
+        p.file("outside.txt", "")
+            .file("src/lib.rs", "")
+            .file("bar/Cargo.toml", &basic_manifest("bar", "0.1.0"))
+            .file("bar/src/lib.rs", "")
+    });
+
+    p.change_file("outside.txt", "dirty");
+    p.change_file("bar/src/new.rs", "");
+
+    p.cargo("fix")
+        .cwd("bar")
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[ERROR] the working directory of this package has uncommitted changes, and `cargo fix` can potentially perform destructive changes; if you'd like to suppress this error pass `--allow-dirty`, or commit the changes to these files:
+
+  * bar/src/new.rs (dirty)
+  * outside.txt (dirty)
+
+
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn errors_about_dirty_submodules() {
+    let sub = git::new("sub", |p| p.file("lib.rs", ""));
+    let (p, repo) = git::new_repo("foo", |p| p.file("src/lib.rs", ""));
+    let url = sub.url().to_string();
+    for path in [
+        "clean",
+        "ignore_all_config",
+        "ignore_all_gitmodules",
+        "modified",
+        "new_commit",
+        "untracked",
+    ] {
+        git::add_submodule(&repo, &url, Path::new(path));
+    }
+    let mut gitmodules = git2::Config::open(&p.root().join(".gitmodules")).unwrap();
+    gitmodules
+        .set_str("submodule.ignore_all_gitmodules.ignore", "all")
+        .unwrap();
+    git::add(&repo);
+    git::commit(&repo);
+    let mut config = repo.config().unwrap();
+    config
+        .set_str("submodule.ignore_all_config.ignore", "all")
+        .unwrap();
+
+    p.change_file("ignore_all_config/lib.rs", "// dirty");
+    p.change_file("ignore_all_gitmodules/lib.rs", "// dirty");
+    p.change_file("modified/lib.rs", "// dirty");
+    p.change_file("untracked/new.rs", "");
+    let new_commit = git2::Repository::open(p.root().join("new_commit")).unwrap();
+    git::commit(&new_commit);
+
+    p.cargo("fix")
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[ERROR] the working directory of this package has uncommitted changes, and `cargo fix` can potentially perform destructive changes; if you'd like to suppress this error pass `--allow-dirty`, or commit the changes to these files:
+
+  * modified (dirty)
+  * new_commit (dirty)
+  * untracked (dirty)
+
+
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
 fn do_not_fix_tests_by_default() {
     let p = project()
         .file("src/lib.rs", "pub fn foo() { let mut x = 3; let _ = x; }")
@@ -866,7 +1050,7 @@ process requires following these steps:
 More details may be found at
 https://doc.rust-lang.org/edition-guide/editions/transitioning-an-existing-project-to-a-new-edition.html
 
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 ", next=next, latest_stable=latest_stable, prev=prev))
         .run();
 
@@ -882,7 +1066,7 @@ https://doc.rust-lang.org/edition-guide/editions/transitioning-an-existing-proje
 [MIGRATING] Cargo.toml from {latest_stable} edition to {next}
 [CHECKING] foo v0.1.0 ([ROOT]/foo)
 [MIGRATING] src/lib.rs from {latest_stable} edition to {next}
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 ",
             latest_stable = latest_stable,
             next = next,
@@ -917,7 +1101,7 @@ fn prepare_for_latest_stable() {
 [MIGRATING] Cargo.toml from {previous} edition to {latest_stable}
 [CHECKING] foo v0.1.0 ([ROOT]/foo)
 [MIGRATING] src/lib.rs from {previous} edition to {latest_stable}
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 ",
         ))
         .run();
@@ -1025,7 +1209,7 @@ fn fix_overlapping() {
 [CHECKING] foo v0.0.1 ([ROOT]/foo)
 [MIGRATING] src/lib.rs from 2015 edition to 2018
 [FIXED] src/lib.rs (2 fixes)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -1062,7 +1246,7 @@ fn fix_idioms() {
         .with_stderr_data(str![[r#"
 [CHECKING] foo v0.1.0 ([ROOT]/foo)
 [FIXED] src/lib.rs (1 fix)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -1240,7 +1424,7 @@ fn doesnt_rebuild_dependencies() {
         .with_stderr_data(str![[r#"
 [CHECKING] bar v0.1.0 ([ROOT]/foo/bar)
 [CHECKING] foo v0.1.0 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -1250,7 +1434,7 @@ fn doesnt_rebuild_dependencies() {
         .with_stdout_data("")
         .with_stderr_data(str![[r#"
 [CHECKING] foo v0.1.0 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -1355,7 +1539,7 @@ fn only_warn_for_relevant_crates() {
 [CHECKING] a v0.1.0 ([ROOT]/foo/a)
 [CHECKING] foo v0.1.0 ([ROOT]/foo)
 [MIGRATING] src/lib.rs from 2015 edition to 2018
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -1598,7 +1782,7 @@ The following differences only apply when building with dev-dependencies:
 [CHECKING] bar v1.0.0
 [CHECKING] foo v0.1.0 ([ROOT]/foo)
 [MIGRATING] src/lib.rs from 2018 edition to 2021
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]].unordered())
         .run();
@@ -1658,7 +1842,7 @@ fn fix_edition_2021() {
 [CHECKING] foo v0.1.0 ([ROOT]/foo)
 [MIGRATING] src/lib.rs from 2018 edition to 2021
 [FIXED] src/lib.rs (1 fix)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -1701,7 +1885,7 @@ fn fix_shared_cross_workspace() {
 [CHECKING] foo v0.1.0 ([ROOT]/foo/foo)
 [CHECKING] bar v0.1.0 ([ROOT]/foo/bar)
 [FIXED] [..]foo/src/shared.rs (2 fixes)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]]
             .unordered(),
@@ -2085,7 +2269,7 @@ fn fix_in_dependency() {
   = [NOTE] `#[warn(unused_variables)]` on by default
 
 [WARNING] `foo` (lib) generated 1 warning (run `cargo fix --lib -p foo` to apply 1 suggestion)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -2447,7 +2631,7 @@ fn main() {
         .with_stderr_data(str![[r#"
 [CHECKING] foo v0.0.1 ([ROOT]/foo)
 [FIXED] src/main.rs (1 fix)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -2495,7 +2679,7 @@ edition = "2021"
 [FIXED] Cargo.toml (1 fix)
 [CHECKING] foo v0.0.0 ([ROOT]/foo)
 [MIGRATING] src/lib.rs from 2021 edition to 2024
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -2544,7 +2728,7 @@ edition = "2021"
 [FIXED] Cargo.toml (1 fix)
 [CHECKING] foo v0.0.0 ([ROOT]/foo)
 [MIGRATING] src/lib.rs from 2021 edition to 2024
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -2599,7 +2783,7 @@ fn main() {
 [FIXED] foo.rs (1 fix)
 [CHECKING] foo v0.0.0 ([ROOT]/foo/foo.rs)
 [MIGRATING] foo.rs from 2021 edition to 2024
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -2712,7 +2896,7 @@ default = "allow"
 [CHECKING] foo v0.0.0 ([ROOT]/foo)
 [MIGRATING] src/lib.rs from 2021 edition to 2024
 [MIGRATING] examples/ex.rs from 2021 edition to 2024
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -2829,7 +3013,7 @@ default = "allow"
 [MIGRATING] foo/Cargo.toml from 2021 edition to 2024
 [CHECKING] foo v0.0.0 ([ROOT]/foo/foo)
 [MIGRATING] foo/src/lib.rs from 2021 edition to 2024
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -2988,7 +3172,7 @@ dep_df_false = { version = "0.1.0", default-features = false }
 [MIGRATING] pkg_df_false/src/lib.rs from 2021 edition to 2024
 [MIGRATING] pkg_df_true/src/lib.rs from 2021 edition to 2024
 [MIGRATING] pkg_default/src/lib.rs from 2021 edition to 2024
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]]
             .unordered(),
@@ -3085,7 +3269,7 @@ fn fix_edition_skips_old_editions() {
         .masquerade_as_nightly_cargo(&["fix-edition"])
         .with_stderr_data(str![[r#"
 [CHECKING] e2024 v0.0.0 ([ROOT]/foo/e2024)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -3112,10 +3296,10 @@ fn fix_edition_future() {
 [MIGRATING] Cargo.toml from 2024 edition to future
 [CHECKING] foo v0.0.0 ([ROOT]/foo)
 [MIGRATING] src/lib.rs from 2024 edition to future
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
      Updated edition to future
 [CHECKING] foo v0.0.0 ([ROOT]/foo)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -3147,7 +3331,7 @@ fn script_without_frontmatter() {
 [HELP] to pin the edition, run `cargo fix --manifest-path [ROOT]/foo/echo.rs`
 [FIXED] echo.rs (1 fix)
 [CHECKING] echo v0.0.0 ([ROOT]/foo/echo.rs)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -3187,7 +3371,7 @@ fn main() {}",
 [HELP] to pin the edition, run `cargo fix --manifest-path [ROOT]/foo/echo.rs`
 [FIXED] echo.rs (1 fix)
 [CHECKING] echo v0.0.0 ([ROOT]/foo/echo.rs)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -3229,7 +3413,7 @@ fn main() {}"#,
 [HELP] to pin the edition, run `cargo fix --manifest-path [ROOT]/foo/echo.rs`
 [FIXED] echo.rs (1 fix)
 [CHECKING] foo v0.0.0 ([ROOT]/foo/echo.rs)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -3270,7 +3454,7 @@ fn main() {}"#,
 [HELP] to pin the edition, run `cargo fix --manifest-path [ROOT]/foo/echo.rs`
 [FIXED] echo.rs (1 fix)
 [CHECKING] foo v0.0.0 ([ROOT]/foo/echo.rs)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -3307,7 +3491,7 @@ fn main() {}"#,
         .with_stdout_data(str![""])
         .with_stderr_data(str![[r#"
 [CHECKING] echo v0.0.0 ([ROOT]/foo/echo.rs)
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();

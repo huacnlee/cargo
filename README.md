@@ -77,6 +77,8 @@ the latest release in the background and installs it the same way (checksum
 verified, renamed into place, so running builds are not disturbed). Nothing
 is printed; the last result is in `~/.cargo/.fork-update.log`. Set
 `CARGO_FORK_AUTO_UPDATE=0` to turn it off; it is also off in CI (`CI` set).
+`cargo self-update` updates right away and prints the result, also where
+the background check is off.
 
 Check which cargo is active:
 

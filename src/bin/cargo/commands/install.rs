@@ -97,7 +97,14 @@ pub fn cli() -> Command {
                 .conflicts_with("profile")
                 .help_heading(heading::COMPILATION_OPTIONS),
         )
-        .arg_redundant_default_mode("release", "install", "debug")
+        .arg(
+            flag("release", "")
+                .conflicts_with("profile")
+                .value_parser(clap::builder::UnknownArgumentValueParser::suggest(
+                    "`--release` is the default for `cargo install`; instead `--debug` is supported",
+                ))
+                .hide(true),
+        )
         .arg_profile("Install artifacts with the specified profile")
         .arg_target_tuple("Build for the target tuple")
         .arg_target_dir()
@@ -113,7 +120,7 @@ pub fn exec(gctx: &mut GlobalContext, args: &ArgMatches) -> CliResult {
         gctx.reload_rooted_at(path)?;
     } else {
         // TODO: Consider calling set_search_stop_path(home).
-        gctx.reload_rooted_at(gctx.home().clone().into_path_unlocked())?;
+        gctx.reload_rooted_at(gctx.cargo_home().clone().into_path_unlocked())?;
     }
 
     // In general, we try to avoid normalizing paths in Cargo,

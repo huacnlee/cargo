@@ -441,6 +441,29 @@ fn acquire(
     Ok(())
 }
 
+/// Turns the exclusive lock this handle holds into a shared lock.
+///
+/// On Unix taking a shared lock replaces the exclusive one. On Windows
+/// `LockFileEx` adds the shared lock next to the exclusive one, which then
+/// stays held until both are unlocked, so another process waiting for a
+/// shared lock would wait for this one to exit. The first unlock releases the
+/// exclusive lock and keeps the shared one, but `File::unlock` unlocks twice,
+/// so call `UnlockFile` once here.
+pub(crate) fn downgrade_to_shared(file: &File) -> io::Result<()> {
+    imp::lock_shared(file)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::UnlockFile;
+
+        // SAFETY: the handle is valid for the lifetime of `file`.
+        if unsafe { UnlockFile(file.as_raw_handle(), 0, 0, u32::MAX, u32::MAX) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
 pub fn is_on_nfs_mount(path: &Path) -> bool {
     use std::ffi::CString;

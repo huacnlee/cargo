@@ -204,6 +204,145 @@ fn clean_p_only_cleans_specified_package() {
     );
 }
 
+#[cargo_test]
+fn clean_workspace_does_not_touch_non_workspace_packages() {
+    Package::new("external_dependency", "0.1.0").publish();
+    let foo_manifest = r#"
+        [package]
+        name = "foo"
+        version = "0.1.0"
+        edition = "2015"
+
+        [dependencies]
+        external_dependency = "0.1.0"
+        "#;
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                members = [
+                    "foo",
+                    "foo_core",
+                    "foo-base",
+                ]
+            "#,
+        )
+        .file("foo/Cargo.toml", foo_manifest)
+        .file("foo/src/lib.rs", "//! foo")
+        .file("foo_core/Cargo.toml", &basic_manifest("foo_core", "0.1.0"))
+        .file("foo_core/src/lib.rs", "//! foo_core")
+        .file("foo-base/Cargo.toml", &basic_manifest("foo-base", "0.1.0"))
+        .file("foo-base/src/lib.rs", "//! foo-base")
+        .build();
+
+    let units_path = &p.build_dir().join("debug").join("build");
+
+    p.cargo("check -p foo -p foo_core -p foo-base").run();
+
+    let mut fingerprint_names = get_fingerprints_without_hashes(units_path);
+
+    // Artifacts present for all after building
+    assert!(fingerprint_names.iter().any(|e| e == "foo"));
+    assert!(fingerprint_names.iter().any(|e| e == "foo_core"));
+    assert!(fingerprint_names.iter().any(|e| e == "foo-base"));
+
+    let num_external_dependency_artifacts = fingerprint_names
+        .iter()
+        .filter(|&e| e == "external_dependency")
+        .count();
+    assert_ne!(num_external_dependency_artifacts, 0);
+
+    p.cargo("clean --workspace").run();
+
+    fingerprint_names = get_fingerprints_without_hashes(units_path);
+
+    // Cleaning workspace members leaves artifacts for the external dependency
+    assert!(
+        !fingerprint_names
+            .iter()
+            .any(|e| e == "foo" || e == "foo_core" || e == "foo-base")
+    );
+    assert_eq!(
+        fingerprint_names
+            .iter()
+            .filter(|&e| e == "external_dependency")
+            .count(),
+        num_external_dependency_artifacts,
+    );
+}
+
+#[cargo_test]
+fn clean_workspace_with_extra_package_specifiers() {
+    Package::new("external_dependency_1", "0.1.0").publish();
+    Package::new("external_dependency_2", "0.1.0").publish();
+    let foo_manifest = r#"
+        [package]
+        name = "foo"
+        version = "0.1.0"
+        edition = "2015"
+
+        [dependencies]
+        external_dependency_1 = "0.1.0"
+        external_dependency_2 = "0.1.0"
+        "#;
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [workspace]
+                members = [
+                    "foo",
+                    "foo_core",
+                    "foo-base",
+                ]
+            "#,
+        )
+        .file("foo/Cargo.toml", foo_manifest)
+        .file("foo/src/lib.rs", "//! foo")
+        .file("foo_core/Cargo.toml", &basic_manifest("foo_core", "0.1.0"))
+        .file("foo_core/src/lib.rs", "//! foo_core")
+        .file("foo-base/Cargo.toml", &basic_manifest("foo-base", "0.1.0"))
+        .file("foo-base/src/lib.rs", "//! foo-base")
+        .build();
+
+    let units_path = &p.build_dir().join("debug").join("build");
+
+    p.cargo("check -p foo -p foo_core -p foo-base").run();
+
+    let mut fingerprint_names = get_fingerprints_without_hashes(units_path);
+
+    // Artifacts present for all after building
+    assert!(fingerprint_names.iter().any(|e| e == "foo"));
+    assert!(fingerprint_names.iter().any(|e| e == "foo_core"));
+    assert!(fingerprint_names.iter().any(|e| e == "foo-base"));
+
+    let num_external_dependency_2_artifacts = fingerprint_names
+        .iter()
+        .filter(|&e| e == "external_dependency_2")
+        .count();
+    assert_ne!(num_external_dependency_2_artifacts, 0);
+
+    p.cargo("clean --workspace -p external_dependency_1").run();
+
+    fingerprint_names = get_fingerprints_without_hashes(units_path);
+
+    // Cleaning workspace members and external_dependency_1 leaves artifacts for the external_dependency_2
+    assert!(
+        !fingerprint_names.iter().any(|e| e == "foo"
+            || e == "foo_core"
+            || e == "foo-base"
+            || e == "external_dependency_1")
+    );
+    assert_eq!(
+        fingerprint_names
+            .iter()
+            .filter(|&e| e == "external_dependency_2")
+            .count(),
+        num_external_dependency_2_artifacts,
+    );
+}
+
 fn get_fingerprints_without_hashes(fingerprint_path: &Path) -> Vec<String> {
     std::fs::read_dir(fingerprint_path)
         .expect("Build dir should be readable")
@@ -384,7 +523,7 @@ fn build_script() {
 [RUNNING] `rustc [..] build.rs [..]`
 [RUNNING] `[ROOT]/foo/target/debug/build/foo/[HASH]/out/build_script_build`
 [RUNNING] `rustc [..] src/main.rs [..]`
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -506,7 +645,13 @@ fn clean_remove_rlib_rmeta() {
         .build();
 
     p.cargo("build").run();
-    assert!(p.target_debug_dir().join("libfoo.rlib").exists());
+    assert!(!p.target_debug_dir().join("libfoo.rlib").exists());
+    let rlib = p
+        .glob("target/debug/build/*/*/out/*.rlib")
+        .next()
+        .unwrap()
+        .unwrap();
+    assert!(rlib.exists());
     let rmeta = p
         .glob("target/debug/build/*/*/out/*.rmeta")
         .next()
@@ -515,6 +660,7 @@ fn clean_remove_rlib_rmeta() {
     assert!(rmeta.exists());
     p.cargo("clean -p foo").run();
     assert!(!p.target_debug_dir().join("libfoo.rlib").exists());
+    assert!(!rlib.exists());
     assert!(!rmeta.exists());
 }
 
@@ -603,6 +749,29 @@ fn package_cleans_all_the_things() {
         .run();
     p.cargo("clean -p foo-bar --target").arg(rustc_host()).run();
     assert_all_clean(&p.build_dir());
+}
+
+#[cargo_test]
+fn clean_p_respects_build_target_config() {
+    let p = project()
+        .file("Cargo.toml", &basic_manifest("foo", "0.1.0"))
+        .file("src/lib.rs", "")
+        .file(
+            ".cargo/config.toml",
+            &format!("[build]\ntarget = \"{}\"", rustc_host()),
+        )
+        .build();
+
+    p.cargo("build").run();
+    p.cargo("clean -p foo --dry-run")
+        .with_stderr_data(str![[r#"
+[SUMMARY] [FILE_NUM] files, [FILE_SIZE]B total
+[WARNING] no files deleted due to --dry-run
+
+"#]])
+        .run();
+    p.cargo("clean -p foo").run();
+    assert_all_clean(&p.build_dir().join(rustc_host()));
 }
 
 // Ensures that all files for the package have been deleted.
@@ -862,7 +1031,7 @@ fn clean_spec_reserved() {
 [RUNNING] `rustc [..]`
 [RUNNING] `rustc [..]`
 [RUNNING] `rustc [..]`
-[FINISHED] `dev` profile [unoptimized + debuginfo] target(s) in [ELAPSED]s
+[FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s
 
 "#]])
         .run();
@@ -949,6 +1118,20 @@ warning: no files deleted due to --dry-run
             .raw(),
         )
         .run();
+
+    p.cargo("clean")
+        // Keep .rustc_info.json out of the file count and size.
+        .env("CARGO_CACHE_RUSTC_INFO", "0")
+        .with_stderr_data(
+            str![[r#"
+     Removed 2 files, 1.0KiB total
+
+"#]]
+            .raw(),
+        )
+        .run();
+    assert!(!original.exists());
+    assert!(!linked.exists());
 }
 
 #[cargo_test]
@@ -987,6 +1170,156 @@ fn quiet_does_not_show_summary() {
 
 "#]])
         .run();
+}
+
+#[cargo_test]
+fn target_dir_is_file() {
+    let p = project()
+        .file("Cargo.toml", &basic_bin_manifest("foo"))
+        .file("src/foo.rs", &main_file(r#""i am foo""#, &[]))
+        .file("target", "")
+        .build();
+
+    p.cargo("clean")
+        .with_stderr_data(str![[r#"
+[ERROR] cannot clean `[ROOT]/foo/target`: not a directory
+ |
+ = [NOTE] cleaning has been aborted to prevent accidental deletion of unrelated files
+
+"#]])
+        .with_status(101)
+        .run();
+
+    assert!(p.root().join("target").exists());
+}
+
+#[cargo_test]
+fn explicit_target_dir_is_file() {
+    let p = project()
+        .file("Cargo.toml", &basic_bin_manifest("foo"))
+        .file("src/foo.rs", &main_file(r#""i am foo""#, &[]))
+        .file("bar", "")
+        .build();
+
+    p.cargo("clean --target-dir bar")
+        .with_stderr_data(str![[r#"
+[ERROR] cannot clean `[ROOT]/foo/bar`: not a directory
+ |
+ = [NOTE] cleaning has been aborted to prevent accidental deletion of unrelated files
+
+"#]])
+        .with_status(101)
+        .run();
+
+    assert!(p.root().join("bar").exists());
+}
+
+#[cargo_test]
+fn env_target_dir_is_file() {
+    let p = project()
+        .file("Cargo.toml", &basic_bin_manifest("foo"))
+        .file("src/foo.rs", &main_file(r#""i am foo""#, &[]))
+        .file("bar", "")
+        .build();
+
+    p.cargo("clean")
+        .env("CARGO_TARGET_DIR", "bar")
+        .with_stderr_data(str![[r#"
+[ERROR] cannot clean `[ROOT]/foo/bar`: not a directory
+ |
+ = [NOTE] cleaning has been aborted to prevent accidental deletion of unrelated files
+
+"#]])
+        .with_status(101)
+        .run();
+
+    assert!(p.root().join("bar").exists());
+}
+
+#[cargo_test]
+fn config_target_dir_is_file() {
+    let p = project()
+        .file("Cargo.toml", &basic_bin_manifest("foo"))
+        .file("src/foo.rs", &main_file(r#""i am foo""#, &[]))
+        .file("bar", "")
+        .file(
+            ".cargo/config.toml",
+            "[build]
+        target-dir = 'bar'",
+        )
+        .build();
+
+    p.cargo("clean")
+        .with_stderr_data(str![[r#"
+[ERROR] cannot clean `[ROOT]/foo/bar`: not a directory
+ |
+ = [NOTE] cleaning has been aborted to prevent accidental deletion of unrelated files
+
+"#]])
+        .with_status(101)
+        .run();
+
+    assert!(p.root().join("bar").exists());
+}
+
+#[cargo_test]
+fn target_dir_is_symlink_dir() {
+    let p = project()
+        .file("Cargo.toml", &basic_bin_manifest("foo"))
+        .file("src/foo.rs", &main_file(r#""i am foo""#, &[]))
+        .symlink_dir("bar-dest", "target")
+        .file("bar-dest/.keep", "")
+        .build();
+
+    let mut check = p.cargo("clean");
+    #[cfg(windows)]
+    {
+        check.with_stderr_data(str![[r#"
+[REMOVED] 1 file
+
+"#]]);
+    }
+    #[cfg(not(windows))]
+    {
+        check.with_stderr_data(str![[r#"
+[REMOVED] 1 file, [FILE_SIZE]B total
+
+"#]]);
+    }
+    check.with_status(0).run();
+
+    // make sure cargo has not deleted the files of the symlinked target dir
+    assert!(p.root().join("bar-dest/.keep").exists());
+}
+
+#[cargo_test]
+fn target_dir_is_symlink_file() {
+    let p = project()
+        .file("Cargo.toml", &basic_bin_manifest("foo"))
+        .file("src/foo.rs", &main_file(r#""i am foo""#, &[]))
+        .symlink("bar-dest", "target")
+        .file("bar-dest", "")
+        .build();
+
+    let mut check = p.cargo("clean");
+    #[cfg(windows)]
+    {
+        check.with_stderr_data(str![[r#"
+[REMOVED] 1 file
+
+"#]]);
+    }
+    #[cfg(not(windows))]
+    {
+        check.with_stderr_data(str![[r#"
+[REMOVED] 1 file, [FILE_SIZE]B total
+
+"#]]);
+    }
+    check.with_status(0).run();
+
+    // make sure cargo has not deleted the file of the symlinked target dir
+    assert!(p.root().join("bar-dest").exists());
 }
 
 #[cargo_test]

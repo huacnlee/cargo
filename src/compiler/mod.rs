@@ -266,12 +266,16 @@ fn compile<'gctx>(
                     rustc(build_runner, unit, exec)?
                 };
                 let work = work.then(link_targets(build_runner, unit, false)?);
-                // Another Cargo may build a shared unit while this one waits
-                // for the exclusive lock below; reuse its output then.
+                // Another Cargo may build a shared unit (either in shared-deps
+                // or a content-keyed workspace unit) while this one waits for
+                // the exclusive lock below; reuse its output then.
+                let is_reusable_shared = build_runner.files().is_shared_unit(unit)
+                    || build_runner
+                        .shared_units
+                        .as_ref()
+                        .is_some_and(|s| s.content(unit).is_some());
                 match fingerprint::built_elsewhere(build_runner, unit) {
-                    Some(built_elsewhere)
-                        if lock.is_some() && build_runner.files().is_shared_unit(unit) =>
-                    {
+                    Some(built_elsewhere) if lock.is_some() && is_reusable_shared => {
                         let built_elsewhere: Arc<dyn Fn() -> bool + Send + Sync> =
                             Arc::new(built_elsewhere);
                         reuse_check = Some(Arc::clone(&built_elsewhere));
@@ -292,24 +296,29 @@ fn compile<'gctx>(
 
             // If -Zfine-grain-locking is enabled, we wrap the job with an upgrade to exclusive
             // lock before starting, then downgrade to a shared lock after the job is finished.
-            if build_runner.bcx.gctx.cli_unstable().fine_grain_locking && job.freshness().is_dirty()
-            {
+            if build_runner.bcx.gctx.cli_unstable().fine_grain_locking {
                 if let Some(lock) = lock {
-                    // Here we unlock the current shared lock to avoid deadlocking with other cargo
-                    // processes. Then we configure our compile job to take an exclusive lock
-                    // before starting. Once we are done compiling (including both rmeta and rlib)
-                    // we downgrade to a shared lock to allow other cargo's to read the build unit.
-                    // We will hold this shared lock for the remainder of compilation to prevent
-                    // other cargo from re-compiling while we are still using the unit.
-                    build_runner.lock_manager.unlock(&lock)?;
-                    let fingerprint = build_runner.files().fingerprint_file_path(unit, "");
-                    job.before(match reuse_check {
-                        Some(built_elsewhere) => {
-                            prebuild_lock_or_reuse(lock.clone(), built_elsewhere, fingerprint)
-                        }
-                        None => prebuild_lock_exclusive(lock.clone(), fingerprint),
-                    });
-                    job.after(downgrade_lock_to_shared(lock));
+                    if job.freshness().is_dirty() {
+                        // Here we unlock the current shared lock to avoid deadlocking with other cargo
+                        // processes. Then we configure our compile job to take an exclusive lock
+                        // before starting. Once we are done compiling (including both rmeta and rlib)
+                        // we downgrade to a shared lock to allow other cargo's to read the build unit.
+                        // We will hold this shared lock for the remainder of compilation to prevent
+                        // other cargo from re-compiling while we are still using the unit.
+                        build_runner.lock_manager.unlock(&lock)?;
+                        let fingerprint = build_runner.files().fingerprint_file_path(unit, "");
+                        job.before(match reuse_check {
+                            Some(built_elsewhere) => {
+                                prebuild_lock_or_reuse(lock.clone(), built_elsewhere, fingerprint)
+                            }
+                            None => prebuild_lock_exclusive(lock.clone(), fingerprint),
+                        });
+                        job.after(downgrade_lock_to_shared(lock));
+                    } else {
+                        // Fresh units keep their shared `.lock` until Cargo exits,
+                        // so they no longer need the separate queued-unit GC lock.
+                        build_runner.lock_manager.release_gc_lock(&lock);
+                    }
                 }
             }
 

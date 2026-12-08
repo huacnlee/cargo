@@ -86,7 +86,7 @@ use filetime::FileTime;
 use tracing::debug;
 
 use crate::compiler::BuildRunner;
-use crate::compiler::locking::GC_LOCK_FILE;
+use crate::compiler::locking::{GC_LOCK_FILE, is_gc_lock_file, unit_gc_lock_path};
 use crate::compiler::shared_units::{self, OUT_LINKS_DIR};
 use crate::util::flock;
 use crate::util::time_span::maybe_parse_time_span;
@@ -124,6 +124,9 @@ const MAX_MIN_FREE_SPACE: u64 = 20 * 1024 * 1024 * 1024;
 /// before they are removed, so that a build running with it is not disturbed.
 const FOREIGN_OUTPUTS_MAX_UNUSED: Duration = Duration::from_secs(60 * 60);
 const DEFAULT_FREQUENCY: Duration = Duration::from_secs(60 * 60);
+/// Shorter retry cooldown when GC left a build-dir over budget because
+/// concurrent builds held locks on remaining units.
+const RETRY_DELAY: Duration = Duration::from_secs(60);
 /// Incremental dirs kept per crate name, the most recently used first.
 const KEEP_INCREMENTAL: usize = 2;
 
@@ -289,7 +292,9 @@ fn run_inner(build_runner: &BuildRunner<'_, '_>, build_start: SystemTime) -> Car
         if age(mtime(&marker)) < frequency {
             continue;
         }
-        collect(
+        let skipped_before = removed.skipped_in_use;
+        removed.skipped_in_use = false;
+        let over_budget = collect(
             &dir,
             &live,
             largest_build,
@@ -302,6 +307,8 @@ fn run_inner(build_runner: &BuildRunner<'_, '_>, build_start: SystemTime) -> Car
             superseded_max_unused,
             &mut removed,
         )?;
+        let root_skipped = removed.skipped_in_use;
+        removed.skipped_in_use |= skipped_before;
         if dir == root {
             let target_dir = ws.target_dir().into_path_unlocked();
             collect_orphan_outputs(&target_dir, settings.max_unused, &mut removed)?;
@@ -309,7 +316,17 @@ fn run_inner(build_runner: &BuildRunner<'_, '_>, build_start: SystemTime) -> Car
                 collect_foreign_outputs(&target_dir, FOREIGN_OUTPUTS_MAX_UNUSED, &mut removed)?;
             }
         }
-        touch(&marker, now)?;
+        // When this root is still over budget because concurrent builds held
+        // locks on candidate units, backdate `.cargo-gc-last` so GC retries
+        // after `RETRY_DELAY` instead of sleeping the full cooldown or
+        // rescanning on every immediate command.
+        if over_budget && root_skipped {
+            let backdate = frequency.saturating_sub(RETRY_DELAY).as_secs() as i64;
+            let retry_stamp = FileTime::from_unix_time(now.unix_seconds() - backdate, 0);
+            touch(&marker, retry_stamp)?;
+        } else {
+            touch(&marker, now)?;
+        }
         if Some(&dir) == shared.as_ref()
             && let Some(targets) = dir.parent()
         {
@@ -455,6 +472,9 @@ struct Removed {
     /// Whole project build-dirs, see [`collect_idle_projects`].
     projects: usize,
     bytes: u64,
+    /// Set when at least one candidate could not be removed because another
+    /// Cargo held its lock.
+    skipped_in_use: bool,
 }
 
 /// Something the collector may remove.
@@ -475,6 +495,8 @@ impl Candidate {
 }
 
 /// Collects one workspace's build-dir, all its targets and profiles together.
+/// Returns `true` if the build-dir is still larger than `max_size` after
+/// eviction.
 fn collect(
     root: &Path,
     live: &HashSet<PathBuf>,
@@ -483,7 +505,7 @@ fn collect(
     settings: &GcSettings,
     superseded_max_unused: Option<Duration>,
     removed: &mut Removed,
-) -> CargoResult<()> {
+) -> CargoResult<bool> {
     let profiles = profile_dirs(root)?;
     let mut candidates = Vec::new();
     for profile in &profiles {
@@ -568,6 +590,7 @@ fn collect(
         MaxSize::Bytes(n) => Some(n),
         MaxSize::Auto => Some(largest_build * 2),
     };
+    let mut over_budget = false;
     if let Some(max_size) = max_size {
         let mut total = 0;
         for profile in &profiles {
@@ -591,15 +614,53 @@ fn collect(
             }
             total = total.saturating_sub(remove(&c.path, c.package.as_deref(), removed)?);
         }
+        over_budget = total > max_size;
     }
 
-    // Drop package dirs left without any unit.
+    // Clean up orphaned per-unit GC lock files and drop empty package dirs.
     for profile in &profiles {
         for pkg in read_dirs(&profile.join("build"))? {
+            cleanup_orphan_gc_locks(&pkg);
             drop_empty_package(&pkg)?;
         }
     }
-    Ok(())
+    Ok(over_budget)
+}
+
+/// Removes orphaned per-unit `.<hash>.gc-lock` files (whose unit directory is
+/// already gone) and stale package-level `.cargo-gc-lock` files when unlocked.
+fn cleanup_orphan_gc_locks(pkg: &Path) {
+    let Ok(entries) = fs::read_dir(pkg) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !is_gc_lock_file(&name) || name == GC_LOCK_FILE {
+            continue;
+        }
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let unit_name = name_str
+            .strip_prefix('.')
+            .and_then(|s| s.strip_suffix(".gc-lock"));
+        if unit_name.is_some_and(|u| pkg.join(u).exists()) {
+            continue;
+        }
+        let lock_path = entry.path();
+        if let Ok(file) = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+        {
+            if flock::try_lock_exclusive(&file).is_ok()
+                && super::locking::is_current_lock(&file, &lock_path)
+                && unit_name.is_none_or(|u| !pkg.join(u).exists())
+            {
+                let _ = fs::remove_file(&lock_path);
+            }
+        }
+    }
 }
 
 /// Removes `build/<pkg>/` and its lock when no unit is left in it and no
@@ -1116,42 +1177,54 @@ fn profile_dirs(root: &Path) -> CargoResult<Vec<PathBuf>> {
 /// Cargo holds the lock of, and incremental dirs whose session a running
 /// rustc has locked (`s-*.lock`).
 fn remove(path: &Path, package: Option<&Path>, removed: &mut Removed) -> CargoResult<u64> {
-    let file = if let Some(pkg) = package {
+    let lock_info = if let Some(pkg) = package {
+        let lock_path = if pkg == path {
+            pkg.join(GC_LOCK_FILE)
+        } else {
+            let Some(p) = unit_gc_lock_path(pkg, path) else {
+                return Ok(0);
+            };
+            p
+        };
         let file = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(pkg.join(GC_LOCK_FILE));
+            .open(&lock_path);
         let file = match file {
             Ok(file) => file,
             // Another Cargo removed the empty package.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(e) => return Err(e.into()),
         };
-        Some((pkg, file))
+        Some((lock_path, file))
     } else {
         None
     };
-    remove_with_file(path, package, removed, file)
+    remove_with_file(path, package, removed, lock_info)
 }
 
 fn remove_with_file(
     path: &Path,
     package: Option<&Path>,
     removed: &mut Removed,
-    file: Option<(&Path, fs::File)>,
+    lock_info: Option<(PathBuf, fs::File)>,
 ) -> CargoResult<u64> {
     let is_package = package == Some(path);
-    let _gc_lock = if let Some((pkg, file)) = file {
+    let _gc_lock = if let Some((lock_path, file)) = lock_info {
         match flock::try_lock_exclusive(&file) {
             Ok(()) => {
-                if !super::locking::is_current_lock(&file, &pkg.join(GC_LOCK_FILE)) {
+                if !super::locking::is_current_lock(&file, &lock_path) {
+                    removed.skipped_in_use = true;
                     return Ok(0);
                 }
-                Some(file)
+                Some((lock_path, file))
             }
-            Err(fs::TryLockError::WouldBlock) => return Ok(0),
+            Err(fs::TryLockError::WouldBlock) => {
+                removed.skipped_in_use = true;
+                return Ok(0);
+            }
             Err(fs::TryLockError::Error(e)) => return Err(e.into()),
         }
     } else {
@@ -1180,6 +1253,7 @@ fn remove_with_file(
             Ok(()) => _locks.push(file),
             Err(fs::TryLockError::WouldBlock) => {
                 debug!("build.gc skipping {}: in use", path.display());
+                removed.skipped_in_use = true;
                 return Ok(0);
             }
             Err(fs::TryLockError::Error(e)) => return Err(e.into()),
@@ -1188,10 +1262,10 @@ fn remove_with_file(
     let size = cargo_util::du(path, &[]).unwrap_or(0);
     debug!("build.gc removing {}", path.display());
     if is_package {
-        // Keep the package lock's inode stable for builders waiting on it.
+        // Keep GC lock files' inodes stable for builders waiting on them.
         for entry in fs::read_dir(path)? {
             let entry = entry?;
-            if entry.file_name() != GC_LOCK_FILE {
+            if !is_gc_lock_file(&entry.file_name()) {
                 if entry.file_type()?.is_dir() {
                     paths::remove_dir_all(&entry.path())?;
                 } else {
@@ -1201,6 +1275,9 @@ fn remove_with_file(
         }
     } else {
         paths::remove_dir_all(path)?;
+        if let Some((ref lock_path, _)) = _gc_lock {
+            let _ = fs::remove_file(lock_path);
+        }
     }
     if size > 0 {
         removed.count += 1;
@@ -1232,7 +1309,7 @@ fn crate_name(dir: &Path) -> &str {
 
 fn has_package_content(dir: &Path) -> CargoResult<bool> {
     for entry in fs::read_dir(dir)? {
-        if entry?.file_name() != GC_LOCK_FILE {
+        if !is_gc_lock_file(&entry?.file_name()) {
             return Ok(true);
         }
     }
@@ -1370,9 +1447,19 @@ mod tests {
         let unit = pkg.join("0123456789abcdef");
         fs::create_dir_all(&unit).unwrap();
         fs::write(unit.join("output"), "queued").unwrap();
+        let unit_lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(unit_gc_lock_path(&pkg, &unit).unwrap())
+            .unwrap();
+        flock::lock_shared(&unit_lock).unwrap();
         let mut removed = Removed::default();
         assert_eq!(remove(&unit, Some(&pkg), &mut removed).unwrap(), 0);
         assert!(unit.join("output").exists());
+        assert!(removed.skipped_in_use);
+        drop(unit_lock);
         drop(builder);
         fs::remove_dir_all(pkg).unwrap();
     }
@@ -1380,20 +1467,106 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn stale_gc_cannot_remove_builder_unit() {
-        let (pkg, stale, builder) = stale_gc_files("unit");
+        let pkg = std::env::temp_dir().join(format!("gc-stale-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&pkg);
+        fs::create_dir_all(&pkg).unwrap();
         let unit = pkg.join("0123456789abcdef");
         fs::create_dir_all(&unit).unwrap();
         fs::write(unit.join("output"), "queued").unwrap();
+        let lock_path = unit_gc_lock_path(&pkg, &unit).unwrap();
+        let open = || {
+            fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .unwrap()
+        };
+        let stale = open();
+        fs::remove_file(&lock_path).unwrap();
+        let builder = open();
+        flock::lock_shared(&builder).unwrap();
         let mut removed = Removed::default();
         assert_eq!(
-            remove_with_file(&unit, Some(&pkg), &mut removed, Some((&pkg, stale))).unwrap(),
+            remove_with_file(
+                &unit,
+                Some(&pkg),
+                &mut removed,
+                Some((lock_path.clone(), stale))
+            )
+            .unwrap(),
             0
         );
         assert!(unit.join("output").exists());
-        assert_builder_lock_remains(&pkg, &builder);
-        assert_eq!((removed.count, removed.bytes), (0, 0));
+        assert!(removed.skipped_in_use);
         drop(builder);
         fs::remove_dir_all(pkg).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn gc_removes_stale_sibling_while_another_unit_is_locked() {
+        let tmp = std::env::temp_dir().join(format!("gc-sibling-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let pkg = tmp.join("debug/build/foo");
+        let active = pkg.join("aaaaaaaaaaaaaaaa");
+        let stale = pkg.join("bbbbbbbbbbbbbbbb");
+        fs::create_dir_all(&active).unwrap();
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(active.join("output"), "active-payload").unwrap();
+        fs::write(stale.join("output"), "stale-payload").unwrap();
+        let active_lock_path = unit_gc_lock_path(&pkg, &active).unwrap();
+        let active_lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&active_lock_path)
+            .unwrap();
+        flock::lock_shared(&active_lock).unwrap();
+
+        let settings = GcSettings {
+            max_unused: Duration::ZERO,
+            max_size: MaxSize::Bytes(0),
+            ..GcSettings::default()
+        };
+        let mut removed = Removed::default();
+        let over_budget = collect(
+            &tmp,
+            &HashSet::default(),
+            0,
+            FileTime::now(),
+            &settings,
+            None,
+            &mut removed,
+        )
+        .unwrap();
+
+        // Active unit stays protected while stale sibling in the same package is reclaimed.
+        assert!(active.join("output").is_file());
+        assert!(!stale.exists());
+        assert!(over_budget);
+        assert!(removed.skipped_in_use);
+        assert!(removed.count >= 1);
+
+        drop(active_lock);
+        let mut removed2 = Removed::default();
+        let over_budget2 = collect(
+            &tmp,
+            &HashSet::default(),
+            0,
+            FileTime::now(),
+            &settings,
+            None,
+            &mut removed2,
+        )
+        .unwrap();
+        assert!(!active.exists());
+        assert!(!pkg.exists());
+        assert!(!over_budget2);
+        assert!(!removed2.skipped_in_use);
+        fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]
@@ -1473,7 +1646,7 @@ mod tests {
                 .truncate(false)
                 .read(true)
                 .write(true)
-                .open(pkg.join(GC_LOCK_FILE))
+                .open(unit_gc_lock_path(&pkg, &unit).unwrap())
                 .unwrap();
             flock::lock_shared(&lock).unwrap();
             let settings = GcSettings {

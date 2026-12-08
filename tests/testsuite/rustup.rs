@@ -694,3 +694,98 @@ fn fork_short_toolchain_name_without_rustup_home() {
         .with_stderr_does_not_contain("rustc a running")
         .run();
 }
+
+/// The rustup proxy puts the toolchain's `lib` directory on the dynamic
+/// loader's search path for whatever it runs. This fork is run directly
+/// instead, and Cargo then runs the toolchain's `rustc` directly too, so the
+/// fork must set that path itself: on macOS the toolchain's `rust-objcopy`
+/// finds `libLLVM.dylib` only through it.
+#[cfg(unix)]
+#[cargo_test]
+fn fork_sets_toolchain_loader_path() {
+    let toolchain = home()
+        .join(".rustup")
+        .join("toolchains")
+        .join("t-test-host");
+    let bin = toolchain.join("bin");
+    bin.mkdir_p();
+    toolchain.join("lib").mkdir_p();
+    // The toolchain's `rustc` reports the first loader path entry it sees.
+    let inner = bin.join("rustc-inner");
+    fs::rename(real_rustc_wrapper(&bin, "rustc t running"), &inner).unwrap();
+    make_exe(
+        &bin,
+        "rustc",
+        r#"
+            let var = if cfg!(target_os = "macos") {
+                "DYLD_FALLBACK_LIBRARY_PATH"
+            } else {
+                "LD_LIBRARY_PATH"
+            };
+            let first = std::env::var_os(var)
+                .and_then(|v| std::env::split_paths(&v).next())
+                .unwrap_or_default();
+            eprintln!("loader path starts with {}", first.display());
+            let r = std::process::Command::new(env!("CARGO_RUSTUP_TEST_inner"))
+                .args(std::env::args_os().skip(1))
+                .status();
+            std::process::exit(r.unwrap().code().unwrap_or(2));
+        "#,
+        &[("CARGO_RUSTUP_TEST_inner", inner)],
+    );
+
+    // `rustc` and `rustup` proxies, hard links of one binary as rustup's are.
+    let cargo_bin = home().join(".cargo").join("bin");
+    cargo_bin.mkdir_p();
+    let proxy = make_exe(
+        &cargo_bin,
+        "rustc",
+        r#"
+            let mut args = std::env::args_os();
+            let stem = std::path::PathBuf::from(args.next().unwrap())
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let args: Vec<_> = args.collect();
+            if stem == "rustup" {
+                assert_eq!(args, ["show", "active-toolchain"]);
+                println!("t-test-host (default)");
+                return;
+            }
+            let rustc = std::path::Path::new(env!("CARGO_RUSTUP_TEST_bin")).join("rustc");
+            let r = std::process::Command::new(rustc).args(args).status();
+            std::process::exit(r.unwrap().code().unwrap_or(2));
+        "#,
+        &[("CARGO_RUSTUP_TEST_bin", bin.clone())],
+    );
+    fs::hard_link(
+        &proxy,
+        cargo_bin.join("rustup").with_extension(EXE_EXTENSION),
+    )
+    .unwrap();
+
+    let p = project().file("src/lib.rs", "").build();
+    let path = prepend_path(&cargo_bin);
+    let lib = "loader path starts with [ROOT]/home/.rustup/toolchains/t-test-host/lib";
+    // Run directly: the fork pins the toolchain itself.
+    p.cargo("check")
+        .env_remove("__CARGO_FORK_DEFAULTS_OPT_OUT")
+        .env_remove("RUSTUP_HOME")
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env("PATH", &path)
+        .with_stderr_contains("rustc t running")
+        .with_stderr_contains(lib)
+        .run();
+    // Toolchain already pinned, as by `rustup run` for `cargo +t`.
+    p.cargo("check")
+        .env_remove("__CARGO_FORK_DEFAULTS_OPT_OUT")
+        .env("RUSTUP_HOME", home().join(".rustup"))
+        .env("RUSTUP_TOOLCHAIN", "t-test-host")
+        .env("PATH", &path)
+        .arg("--release")
+        .with_stderr_contains("rustc t running")
+        .with_stderr_contains(lib)
+        .run();
+}

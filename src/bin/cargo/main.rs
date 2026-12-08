@@ -483,11 +483,12 @@ fn pin_rustup_toolchain() {
     const PIN_GUARD: &str = "__CARGO_FORK_PINNING_TOOLCHAIN";
     let toolchain = std::env::var_os("RUSTUP_TOOLCHAIN");
     let has_home = std::env::var_os("RUSTUP_HOME").is_some();
+    if std::env::var_os("RUSTC").is_some() || std::env::var_os(PIN_GUARD).is_some() {
+        return;
+    }
     // Both set: run through a rustup proxy, or set up like one.
-    if (toolchain.is_some() && has_home)
-        || std::env::var_os("RUSTC").is_some()
-        || std::env::var_os(PIN_GUARD).is_some()
-    {
+    if toolchain.is_some() && has_home {
+        add_toolchain_loader_path();
         return;
     }
     // Like the proxy, set the full toolchain name and `RUSTUP_HOME`: Cargo
@@ -521,4 +522,74 @@ fn pin_rustup_toolchain() {
             unsafe { std::env::set_var("RUSTUP_HOME", home) };
         }
     }
+    add_toolchain_loader_path();
 }
+
+/// Puts the pinned toolchain's `lib` directory first on the dynamic loader's
+/// search path, as the rustup proxy does for everything it runs
+/// (`Toolchain::set_ldpath` in rustup).
+///
+/// Cargo skips the `rustc` proxy and runs the toolchain's `rustc` directly
+/// when it can. Tools that `rustc` runs in turn rely on that search path: on
+/// macOS the toolchain's `rust-objcopy` finds `libLLVM.dylib` only through
+/// it, so without it every `-C strip=debuginfo` unit warns that stripping
+/// failed and keeps its debug info.
+#[cfg(unix)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "runs before the config is loaded"
+)]
+fn add_toolchain_loader_path() {
+    #[cfg(target_os = "macos")]
+    const LOADER_PATH: &str = "DYLD_FALLBACK_LIBRARY_PATH";
+    #[cfg(not(target_os = "macos"))]
+    const LOADER_PATH: &str = "LD_LIBRARY_PATH";
+
+    let Some(toolchain) = std::env::var_os("RUSTUP_TOOLCHAIN") else {
+        return;
+    };
+    let toolchain = Path::new(&toolchain);
+    // The same toolchain directories `GlobalContext::get_tool` looks in.
+    let toolchain_dir = if toolchain.is_absolute() {
+        toolchain.to_path_buf()
+    } else if toolchain.components().count() == 1 {
+        let Some(home) = std::env::var_os("RUSTUP_HOME") else {
+            return;
+        };
+        Path::new(&home).join("toolchains").join(toolchain)
+    } else {
+        return;
+    };
+    let lib = toolchain_dir.join("lib");
+    if !lib.is_dir() {
+        return;
+    }
+    let current = std::env::var_os(LOADER_PATH).filter(|v| !v.is_empty());
+    let mut paths: Vec<PathBuf> = current
+        .as_deref()
+        .map(|v| env::split_paths(v).collect())
+        .unwrap_or_default();
+    if paths.contains(&lib) {
+        return;
+    }
+    // Setting the variable replaces dyld's defaults, so keep them, as rustup
+    // does.
+    #[cfg(target_os = "macos")]
+    if current.is_none() {
+        if let Some(home) = std::env::var_os("HOME") {
+            paths.push(Path::new(&home).join("lib"));
+        }
+        paths.push("/usr/local/lib".into());
+        paths.push("/usr/lib".into());
+    }
+    paths.insert(0, lib);
+    if let Ok(value) = env::join_paths(paths) {
+        // SAFETY: as in `pin_rustup_toolchain`.
+        unsafe { std::env::set_var(LOADER_PATH, value) };
+    }
+}
+
+/// On Windows rustup appends the toolchain's `bin` directory to `PATH`
+/// instead; that is left as it was.
+#[cfg(not(unix))]
+fn add_toolchain_loader_path() {}

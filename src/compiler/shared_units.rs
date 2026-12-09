@@ -217,6 +217,26 @@ impl SharedUnits {
         })
     }
 
+    /// Whether a content-keyed unit in `unit_dir` has a `.cargo-checkout`
+    /// marker proving it was built cleanly and can be reused by `checkout`
+    /// after another concurrent Cargo finished compiling it.
+    pub fn marker_reusable(unit_dir: &Path, checkout: &str) -> bool {
+        let marker = unit_dir.join(MARKER);
+        let Ok(text) = fs::read_to_string(&marker) else {
+            return false;
+        };
+        let mut lines = text.lines();
+        let builder = lines.next().unwrap_or("");
+        if builder.is_empty() {
+            return false;
+        }
+        match lines.next() {
+            None => true,
+            Some(BOUND) => builder == checkout,
+            Some(UNVERIFIED) | Some(_) => false,
+        }
+    }
+
     /// What to record about the unit once rustc has built it.
     pub fn record(&self, unit: &Unit, unit_dir: &Path) -> Option<Record> {
         let content = self.content(unit)?;

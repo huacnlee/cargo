@@ -2012,15 +2012,43 @@ pub fn clear_fingerprint(loc: &Path) -> CargoResult<()> {
 /// inputs since this one found it dirty: the fingerprint on disk is then the
 /// one this build would write.
 ///
-/// Only meaningful for units whose fingerprint does not depend on mtimes, as
-/// is the case for registry and git packages.
+/// Meaningful for registry/git units in the shared deps dir and for
+/// content-keyed workspace units (whose `.cargo-checkout` marker confirms they
+/// are neither checkout-bound nor modified while hashed).
 pub fn built_elsewhere(
     build_runner: &BuildRunner<'_, '_>,
     unit: &Unit,
-) -> Option<impl Fn() -> bool + Send + 'static> {
+) -> Option<impl Fn() -> bool + Send + Sync + 'static> {
     let loc = build_runner.files().fingerprint_file_path(unit, "");
     let fingerprint = Arc::clone(build_runner.fingerprints.get(unit)?);
+    let shared_workspace = build_runner.shared_units.as_ref().and_then(|s| {
+        s.content(unit).map(|content| {
+            (
+                build_runner.files().build_unit_dir(unit),
+                s.checkout().to_owned(),
+                Arc::clone(&content.files),
+                build_runner.files().fingerprint_file_path(unit, "dep-"),
+                unit.pkg.root().to_path_buf(),
+                build_root(build_runner, unit),
+                build_runner.bcx.ws.root().to_path_buf(),
+            )
+        })
+    });
     Some(move || {
+        if let Some((unit_dir, checkout, own_files, dep_info, pkg_root, build_root, ws_root)) =
+            &shared_workspace
+        {
+            if !crate::compiler::shared_units::SharedUnits::marker_reusable(unit_dir, checkout) {
+                return false;
+            }
+            // Only reuse when every file rustc read is covered by the content
+            // hash; files outside `own_files` (e.g. `include_str!("../../...")`)
+            // can differ between concurrent worktrees.
+            match parse_dep_info(pkg_root, build_root, ws_root, dep_info) {
+                Ok(Some(info)) if info.files.keys().all(|f| own_files.contains(f)) => {}
+                _ => return false,
+            }
+        }
         // Dependencies feed this fingerprint, so it is only final now.
         let expected = util::to_hex(fingerprint.hash_u64());
         match fs::read_to_string(&loc) {
@@ -2052,8 +2080,18 @@ fn write_fingerprint(loc: &Path, fingerprint: &Fingerprint) -> CargoResult<()> {
     // This is mostly so outside tools can reliably find out what rust version this file is for,
     // as we can use the full hash.
     let hash = fingerprint.hash_u64();
+    let hex = util::to_hex(hash);
+    // When a unit was reused via `built_elsewhere` under a shared lock, its
+    // fingerprint is already written on disk (a real build truncates `loc` via
+    // `clear_fingerprint` under the exclusive lock). Skipping the write avoids
+    // truncating `loc` under a shared lock while another Cargo reads it.
+    if fs::read_to_string(loc).ok().as_deref() == Some(hex.as_str())
+        && loc.with_extension("json").is_file()
+    {
+        return Ok(());
+    }
     debug!("write fingerprint ({:x}) : {}", hash, loc.display());
-    paths::write(loc, util::to_hex(hash).as_bytes())?;
+    paths::write(loc, hex.as_bytes())?;
 
     let json = serde_json::to_string(fingerprint).unwrap();
     if cfg!(debug_assertions) {

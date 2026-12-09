@@ -720,6 +720,34 @@ fn cargo_clean_should_clean_the_target_dir_and_build_dir() {
     assert_not_exists(&p.root().join("target-dir"));
 }
 
+/// With the build-dir inside the target-dir, the target-dir is the outer
+/// directory and must still get its `CACHEDIR.TAG`, or `cargo clean` refuses it.
+#[cargo_test]
+fn clean_target_dir_with_build_dir_inside_it() {
+    let p = project()
+        .file("src/main.rs", r#"fn main() { println!("Hello, World!") }"#)
+        .file(
+            ".cargo/config.toml",
+            r#"
+            [build]
+            build-dir = "output/intermediates"
+            "#,
+        )
+        .build();
+
+    p.cargo("build --target-dir output")
+        .arg("-Zfine-grain-locking")
+        .masquerade_as_nightly_cargo(&["fine grain locking"])
+        .run();
+
+    assert_exists(&p.root().join("output/CACHEDIR.TAG"));
+
+    p.cargo("clean --target-dir output")
+        .arg("-Zfine-grain-locking")
+        .masquerade_as_nightly_cargo(&["fine grain locking"])
+        .run();
+}
+
 #[cargo_test]
 fn cargo_clean_should_remove_correct_files() {
     Package::new("bar", "0.1.0").publish();

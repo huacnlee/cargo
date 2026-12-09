@@ -1028,12 +1028,27 @@ fn last_project_use(dir: &Path) -> CargoResult<FileTime> {
 }
 
 /// Removes a whole project build-dir unless a build holds one of its
-/// `<profile>/.cargo-build-lock`. It is first renamed away so that a build
-/// starting meanwhile gets a fresh, empty directory.
+/// `<profile>/.cargo-build-lock` or its `.cargo-checkout-lock-*`, which a
+/// build takes before any profile lock. It is first renamed away so that a
+/// build starting meanwhile gets a fresh, empty directory.
 fn remove_project(targets: &Path, dir: &Path, removed: &mut Removed) -> CargoResult<bool> {
     let mut _locks = Vec::new();
+    let mut lock_files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let is_checkout_lock = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(".cargo-checkout-lock-"));
+        if is_checkout_lock {
+            lock_files.push(path);
+        }
+    }
     for profile in profile_dirs(dir)? {
-        let Ok(file) = fs::File::open(profile.join(".cargo-build-lock")) else {
+        lock_files.push(profile.join(".cargo-build-lock"));
+    }
+    for path in lock_files {
+        let Ok(file) = fs::File::open(path) else {
             continue;
         };
         match flock::try_lock_exclusive(&file) {
@@ -1641,6 +1656,11 @@ mod tests {
         let recent = project("recent-1", FileTime::now());
         let current = project("current-1", old);
         let locked = project("locked-1", old);
+        let checkout_locked = project("checkout-locked-1", old);
+        let checkout_lock_file = checkout_locked.join(".cargo-checkout-lock-0123456789abcdef");
+        fs::write(&checkout_lock_file, "").unwrap();
+        filetime::set_file_mtime(&checkout_lock_file, old).unwrap();
+        filetime::set_file_mtime(&checkout_locked, old).unwrap();
         let not_cargo = project("other", old);
         fs::remove_file(not_cargo.join("CACHEDIR.TAG")).unwrap();
         filetime::set_file_mtime(&not_cargo, old).unwrap();
@@ -1648,6 +1668,8 @@ mod tests {
         fs::create_dir_all(&interrupted).unwrap();
         let lock = fs::File::open(locked.join("debug/.cargo-build-lock")).unwrap();
         flock::lock_shared(&lock).unwrap();
+        let checkout_lock = fs::File::open(&checkout_lock_file).unwrap();
+        flock::lock_shared(&checkout_lock).unwrap();
 
         let mut removed = Removed::default();
         let settings = GcSettings {
@@ -1656,18 +1678,20 @@ mod tests {
         };
         collect_idle_projects(&tmp, &[current.as_path()], &settings, &mut removed).unwrap();
         drop(lock);
+        drop(checkout_lock);
         let left = |d: &Path| d.exists();
         let result = (
             left(&idle),
             left(&recent),
             left(&current),
             left(&locked),
+            left(&checkout_locked),
             left(&not_cargo),
             left(&interrupted),
             removed.projects,
         );
         let _ = fs::remove_dir_all(&tmp);
-        assert_eq!(result, (false, true, true, true, true, false, 1));
+        assert_eq!(result, (false, true, true, true, true, true, false, 1));
     }
 
     /// A project build-dir last built `days` ago, with a unit and an

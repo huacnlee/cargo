@@ -153,7 +153,10 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
     /// build-dir, shared-deps and unit lock: a Cargo that waits for the
     /// checkout holds none of them. See [`layout::lock_checkout`].
     fn lock_checkout(&mut self) -> CargoResult<()> {
-        self._checkout_lock = layout::lock_checkout(self.bcx.ws)?;
+        if let Some((path, lock)) = layout::lock_checkout(self.bcx.ws)? {
+            self.compilation.checkout_lock = Some(path);
+            self._checkout_lock = lock;
+        }
         Ok(())
     }
 
@@ -176,6 +179,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             self.collect_tests_and_executables(unit)?;
         }
 
+        self.compilation.checkout_lock = None;
         Ok(self.compilation)
     }
 
@@ -331,6 +335,9 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
                     .insert(dir.clone().into_path_buf());
             }
         }
+        // The lock is released when this returns; processes the caller runs
+        // from the result, such as tests, are not part of the build.
+        self.compilation.checkout_lock = None;
         Ok(self.compilation)
     }
 

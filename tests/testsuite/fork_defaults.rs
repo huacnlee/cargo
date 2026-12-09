@@ -720,7 +720,8 @@ fn parallel_builds_of_shared_deps_do_not_deadlock() {
 }
 
 /// Waits until every child succeeds. A deadlock hangs forever, so after a
-/// deadline this kills the children, runs `report` and panics.
+/// deadline, or when a child fails, this kills and reaps every child, runs
+/// `report` and panics.
 fn wait_for_builds(children: &mut [std::process::Child], report: impl FnOnce()) {
     use std::time::{Duration, Instant};
 
@@ -728,23 +729,48 @@ fn wait_for_builds(children: &mut [std::process::Child], report: impl FnOnce()) 
     // idle one.
     let deadline = Instant::now() + Duration::from_secs(180);
     let mut done = vec![false; children.len()];
-    while !done.iter().all(|d| *d) {
-        if Instant::now() > deadline {
-            for c in children.iter_mut() {
-                let _ = c.kill();
-            }
-            report();
-            panic!("parallel builds of one checkout deadlocked");
+    let failure = loop {
+        if done.iter().all(|d| *d) {
+            return;
         }
+        if Instant::now() > deadline {
+            break "parallel builds of one checkout deadlocked".to_string();
+        }
+        let mut failed = None;
         for (child, done) in children.iter_mut().zip(&mut done) {
             if !*done {
                 if let Some(status) = child.try_wait().unwrap() {
-                    assert!(status.success(), "build failed: {status}");
-                    *done = true;
+                    if status.success() {
+                        *done = true;
+                    } else {
+                        failed = Some(format!("build failed: {status}"));
+                        break;
+                    }
                 }
             }
         }
+        if let Some(failed) = failed {
+            break failed;
+        }
         std::thread::sleep(Duration::from_millis(50));
+    };
+    for c in children.iter_mut() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    report();
+    panic!("{failure}");
+}
+
+/// Prints the last lines of each log, for `wait_for_builds` to report.
+fn print_log_tails(logs: &[(&str, PathBuf)]) {
+    for (name, path) in logs {
+        let log = fs::read_to_string(path).unwrap_or_default();
+        let tail: Vec<_> = log.lines().rev().take(10).collect();
+        eprintln!("--- {name} (last lines) ---");
+        for line in tail.into_iter().rev() {
+            eprintln!("{line}");
+        }
     }
 }
 
@@ -813,72 +839,106 @@ fn parallel_builds_of_workspace_crates_do_not_deadlock() {
         spawn("yx", "check -j1 -p uy2 -p x"),
     ];
     wait_for_builds(&mut children, || {
-        for name in ["xy", "yx"] {
-            let log = std::fs::read_to_string(log(name)).unwrap_or_default();
-            let tail: Vec<_> = log.lines().rev().take(10).collect();
-            eprintln!("--- {name} (last lines) ---");
-            for line in tail.into_iter().rev() {
-                eprintln!("{line}");
-            }
-        }
+        print_log_tails(&[("xy", log("xy")), ("yx", log("yx"))]);
     });
 }
 
 /// Two worktrees of one repository share a build folder, but each has its
-/// own checkout lock, so their builds still run at the same time.
+/// own checkout lock, so their builds still run at the same time: each build
+/// script waits until the other one has started, and a build that waited for
+/// the other build to end would time out.
 #[cargo_test]
 fn worktrees_build_at_the_same_time() {
     let (p, wt) = repo_with_worktree("fn main() { println!(\"{}\", bar::bar()); }");
     // Each checkout has its own `bar` build script and `bar` sources, so
     // their units differ and neither build waits for the other's.
-    let script = |name: &str| {
+    let script = |name: &str, other: &str| {
         format!(
             r#"
             // {name}
             fn main() {{
-                let now = || {{
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_nanos()
-                        .to_string()
-                }};
-                let dir = std::path::PathBuf::from(std::env::var_os("TIMES_DIR").unwrap());
-                std::fs::write(dir.join("{name}.start"), now()).unwrap();
-                std::thread::sleep(std::time::Duration::from_secs(3));
-                std::fs::write(dir.join("{name}.end"), now()).unwrap();
+                let dir = std::path::PathBuf::from(std::env::var_os("MARKERS_DIR").unwrap());
+                std::fs::write(dir.join("{name}.started"), "").unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+                while !dir.join("{other}.started").exists() {{
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "{other} never started: the builds did not run at the same time"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }}
             }}
             "#
         )
     };
-    fs::write(p.root().join("bar/build.rs"), script("foo")).unwrap();
-    fs::write(wt.join("bar/build.rs"), script("wt")).unwrap();
+    fs::write(p.root().join("bar/build.rs"), script("foo", "wt")).unwrap();
+    fs::write(wt.join("bar/build.rs"), script("wt", "foo")).unwrap();
     fs::write(wt.join("bar/src/lib.rs"), "pub fn bar() -> u32 { 2 }").unwrap();
-    let times = paths::root().join("times");
-    fs::create_dir(&times).unwrap();
+    let markers = paths::root().join("markers");
+    fs::create_dir(&markers).unwrap();
 
-    let spawn = |cwd: &std::path::Path| {
+    let log = |name: &str| paths::root().join(format!("{name}.log"));
+    let spawn = |name: &str, cwd: &std::path::Path| {
         let mut cmd = fork_cargo(&p, "build -j1")
             .cwd(cwd)
-            .env("TIMES_DIR", &times)
+            .env("MARKERS_DIR", &markers)
             .build_command();
         cmd.stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
+            .stderr(fs::File::create(log(name)).unwrap());
         cmd.spawn().unwrap()
     };
-    let mut children = [spawn(p.root().as_path()), spawn(&wt)];
-    wait_for_builds(&mut children, || {});
+    let mut children = [spawn("foo", p.root().as_path()), spawn("wt", &wt)];
+    wait_for_builds(&mut children, || {
+        print_log_tails(&[("foo", log("foo")), ("wt", log("wt"))]);
+    });
+}
 
-    let time = |name: &str, kind: &str| -> u128 {
-        fs::read_to_string(times.join(format!("{name}.{kind}")))
-            .unwrap()
-            .parse()
-            .unwrap()
-    };
-    let (foo_start, foo_end) = (time("foo", "start"), time("foo", "end"));
-    let (wt_start, wt_end) = (time("wt", "start"), time("wt", "end"));
-    assert!(
-        foo_start < wt_end && wt_start < foo_end,
-        "build scripts ran one after the other: foo {foo_start}..{foo_end}, wt {wt_start}..{wt_end}"
-    );
+/// A build script that runs Cargo on its own checkout does not wait for the
+/// checkout lock that the Cargo running it holds.
+#[cargo_test]
+fn nested_cargo_in_a_build_script_does_not_wait_for_its_parent() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [workspace]
+            members = ["outer", "inner"]
+            resolver = "2"
+            "#,
+        )
+        .file("inner/Cargo.toml", &basic_manifest("inner", "0.1.0"))
+        .file("inner/src/lib.rs", "")
+        .file(
+            "outer/Cargo.toml",
+            r#"
+            [package]
+            name = "outer"
+            version = "0.1.0"
+            edition = "2015"
+            build = "build.rs"
+            "#,
+        )
+        .file("outer/src/lib.rs", "")
+        .file(
+            "outer/build.rs",
+            r#"
+            fn main() {
+                let status = std::process::Command::new(std::env::var_os("CARGO").unwrap())
+                    .args(["check", "-p", "inner"])
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "nested cargo failed: {status}");
+            }
+            "#,
+        )
+        .build();
+
+    let log = p.root().join("outer.log");
+    let mut cmd = fork_cargo(&p, "check -p outer").build_command();
+    cmd.stdout(std::process::Stdio::null())
+        .stderr(fs::File::create(&log).unwrap());
+    let mut children = [cmd.spawn().unwrap()];
+    wait_for_builds(&mut children, || {
+        print_log_tails(&[("outer", log.clone())]);
+    });
 }

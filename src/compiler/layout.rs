@@ -116,7 +116,7 @@
 
 use crate::compiler::CompileTarget;
 use crate::util::flock::is_on_nfs_mount;
-use crate::util::{CargoResult, FileLock, Filesystem};
+use crate::util::{CargoResult, FileLock, Filesystem, short_hash, try_canonicalize};
 use crate::workspace::Workspace;
 use cargo_util::paths;
 use std::path::{Path, PathBuf};
@@ -131,6 +131,51 @@ pub struct Layout {
     /// using the default build-dir. See [`Workspace::shared_deps_dir`].
     shared_build_dir: Option<BuildDirLayout>,
     _lock: Option<FileLock>,
+}
+
+/// Names the checkout lock file in the environment of every process a build
+/// spawns, see [`lock_checkout`].
+pub const CHECKOUT_LOCK_ENV: &str = "__CARGO_FORK_CHECKOUT_LOCK";
+
+/// Takes the lock that lets one Cargo at a time build a checkout.
+///
+/// Fine-grain locking lets Cargos of one build-dir hold shared locks on
+/// their units and take exclusive ones on the units they rebuild. Two Cargos
+/// of the same checkout plan the same dirty units, so each one waits for
+/// locks the other holds. Taking this lock first, before any unit lock,
+/// makes them run one after the other, as the single build-dir lock of stock
+/// Cargo does. Checkouts at other paths take other locks and stay parallel.
+///
+/// Returns `None` when fine-grain locking is off (the build-dir lock is
+/// exclusive then) or the build-dir is on NFS. Otherwise returns the lock
+/// file path and the lock. The lock is `None` when a Cargo up the process
+/// tree, such as the one that runs this build's build script, holds it: it
+/// exports the path in [`CHECKOUT_LOCK_ENV`], and waiting for it would never end.
+pub fn lock_checkout(ws: &Workspace<'_>) -> CargoResult<Option<(PathBuf, Option<FileLock>)>> {
+    if !ws.gctx().cli_unstable().fine_grain_locking {
+        return Ok(None);
+    }
+    let build_root = ws.build_dir();
+    // Create the directories in the order `Layout::new` does, so that the
+    // outer one is still created, and excluded from backups, by this call
+    // when one contains the other.
+    for dir in outer_first(
+        ws.target_dir().as_path_unlocked(),
+        build_root.as_path_unlocked(),
+    ) {
+        paths::create_dir_all_excluded_from_backups_atomic(dir)?;
+    }
+    if is_on_nfs_mount(build_root.as_path_unlocked()) {
+        return Ok(None);
+    }
+    let root = try_canonicalize(ws.root()).unwrap_or_else(|_| ws.root().to_path_buf());
+    let name = format!(".cargo-checkout-lock-{}", short_hash(&root));
+    let path = build_root.as_path_unlocked().join(&name);
+    if ws.gctx().get_env_os(CHECKOUT_LOCK_ENV) == Some(path.as_os_str()) {
+        return Ok(Some((path, None)));
+    }
+    let lock = build_root.open_rw_exclusive_create(name, ws.gctx(), "checkout")?;
+    Ok(Some((path, Some(lock))))
 }
 
 impl Layout {

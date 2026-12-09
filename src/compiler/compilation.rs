@@ -126,6 +126,12 @@ pub struct Compilation<'gctx> {
 
     gctx: &'gctx GlobalContext,
 
+    /// The checkout lock file this build holds, or inherits from the Cargo
+    /// that runs it. Exported to every process of the build so that a nested
+    /// Cargo on the same checkout does not wait for its parent. Cleared when
+    /// the build ends. See [`crate::compiler::layout::lock_checkout`].
+    pub checkout_lock: Option<PathBuf>,
+
     /// Rustc process to be used by default
     rustc_process: ProcessBuilder,
     /// Rustc process to be used for workspace crates instead of `rustc_process`
@@ -210,6 +216,7 @@ impl<'gctx> Compilation<'gctx> {
             runners,
             linkers,
             lint_warning_count: 0,
+            checkout_lock: None,
         })
     }
 
@@ -447,6 +454,9 @@ impl<'gctx> Compilation<'gctx> {
 
         let cargo_exe = self.gctx.cargo_exe()?;
         cmd.env(crate::CARGO_ENV, cargo_exe);
+        if let Some(lock) = &self.checkout_lock {
+            cmd.env(super::layout::CHECKOUT_LOCK_ENV, lock);
+        }
 
         // When adding new environment variables depending on
         // crate properties which might require rebuild upon change

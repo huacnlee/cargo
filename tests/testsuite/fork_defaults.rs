@@ -718,3 +718,167 @@ fn parallel_builds_of_shared_deps_do_not_deadlock() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+/// Waits until every child succeeds. A deadlock hangs forever, so after a
+/// deadline this kills the children, runs `report` and panics.
+fn wait_for_builds(children: &mut [std::process::Child], report: impl FnOnce()) {
+    use std::time::{Duration, Instant};
+
+    // Loaded CI machines need far more than the ~10s these builds take on an
+    // idle one.
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut done = vec![false; children.len()];
+    while !done.iter().all(|d| *d) {
+        if Instant::now() > deadline {
+            for c in children.iter_mut() {
+                let _ = c.kill();
+            }
+            report();
+            panic!("parallel builds of one checkout deadlocked");
+        }
+        for (child, done) in children.iter_mut().zip(&mut done) {
+            if !*done {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(status.success(), "build failed: {status}");
+                    *done = true;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Two Cargos build one workspace at the same time, in opposite orders: one
+/// builds `x` before `y`, the other `y` before `x`. Each holds a shared lock
+/// on the crate it built until it exits, so without a lock for the whole
+/// checkout each waits for an exclusive lock on the other's crate.
+#[cargo_test]
+fn parallel_builds_of_workspace_crates_do_not_deadlock() {
+    use std::process::Child;
+
+    let member = |name: &str, dep: Option<&str>| {
+        let deps = dep
+            .map(|d| format!("{d} = {{ path = \"../{d}\" }}\n"))
+            .unwrap_or_default();
+        (
+            format!("{name}/Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2015\"\n\
+                 [dependencies]\n{deps}"
+            ),
+        )
+    };
+    let mut p = project().file(
+        "Cargo.toml",
+        r#"
+        [workspace]
+        members = ["x", "y", "ux1", "ux2", "uy1", "uy2"]
+        resolver = "2"
+        "#,
+    );
+    for (name, dep) in [
+        ("x", None),
+        ("y", None),
+        ("ux1", Some("x")),
+        ("ux2", Some("ux1")),
+        ("uy1", Some("y")),
+        ("uy2", Some("uy1")),
+    ] {
+        let (manifest, contents) = member(name, dep);
+        p = p
+            .file(&manifest, &contents)
+            .file(&format!("{name}/src/lib.rs"), "");
+    }
+    // Keeps each Cargo busy long enough for the other to plan these crates
+    // as dirty too.
+    for name in ["x", "y"] {
+        p = p.file(
+            &format!("{name}/build.rs"),
+            "fn main() { std::thread::sleep(std::time::Duration::from_secs(2)); }",
+        );
+    }
+    let p = p.build();
+
+    let log = |name: &str| p.root().join(format!("{name}.log"));
+    let spawn = |name: &str, args: &str| -> Child {
+        let mut cmd = fork_cargo(&p, args).build_command();
+        cmd.stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(log(name)).unwrap());
+        cmd.spawn().unwrap()
+    };
+    // The crate with more dependents builds first: `x` for one, `y` for the
+    // other.
+    let mut children = [
+        spawn("xy", "check -j1 -p ux2 -p y"),
+        spawn("yx", "check -j1 -p uy2 -p x"),
+    ];
+    wait_for_builds(&mut children, || {
+        for name in ["xy", "yx"] {
+            let log = std::fs::read_to_string(log(name)).unwrap_or_default();
+            let tail: Vec<_> = log.lines().rev().take(10).collect();
+            eprintln!("--- {name} (last lines) ---");
+            for line in tail.into_iter().rev() {
+                eprintln!("{line}");
+            }
+        }
+    });
+}
+
+/// Two worktrees of one repository share a build folder, but each has its
+/// own checkout lock, so their builds still run at the same time.
+#[cargo_test]
+fn worktrees_build_at_the_same_time() {
+    let (p, wt) = repo_with_worktree("fn main() { println!(\"{}\", bar::bar()); }");
+    // Each checkout has its own `bar` build script and `bar` sources, so
+    // their units differ and neither build waits for the other's.
+    let script = |name: &str| {
+        format!(
+            r#"
+            // {name}
+            fn main() {{
+                let now = || {{
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos()
+                        .to_string()
+                }};
+                let dir = std::path::PathBuf::from(std::env::var_os("TIMES_DIR").unwrap());
+                std::fs::write(dir.join("{name}.start"), now()).unwrap();
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                std::fs::write(dir.join("{name}.end"), now()).unwrap();
+            }}
+            "#
+        )
+    };
+    fs::write(p.root().join("bar/build.rs"), script("foo")).unwrap();
+    fs::write(wt.join("bar/build.rs"), script("wt")).unwrap();
+    fs::write(wt.join("bar/src/lib.rs"), "pub fn bar() -> u32 { 2 }").unwrap();
+    let times = paths::root().join("times");
+    fs::create_dir(&times).unwrap();
+
+    let spawn = |cwd: &std::path::Path| {
+        let mut cmd = fork_cargo(&p, "build -j1")
+            .cwd(cwd)
+            .env("TIMES_DIR", &times)
+            .build_command();
+        cmd.stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        cmd.spawn().unwrap()
+    };
+    let mut children = [spawn(p.root().as_path()), spawn(&wt)];
+    wait_for_builds(&mut children, || {});
+
+    let time = |name: &str, kind: &str| -> u128 {
+        fs::read_to_string(times.join(format!("{name}.{kind}")))
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let (foo_start, foo_end) = (time("foo", "start"), time("foo", "end"));
+    let (wt_start, wt_end) = (time("wt", "start"), time("wt", "end"));
+    assert!(
+        foo_start < wt_end && wt_start < foo_end,
+        "build scripts ran one after the other: foo {foo_start}..{foo_end}, wt {wt_start}..{wt_end}"
+    );
+}

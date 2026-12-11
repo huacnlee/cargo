@@ -1020,11 +1020,17 @@ impl LocalFingerprint {
 
             // We need to verify that no paths listed in `paths` are newer than
             // the `output` path itself, or the last time the build script ran.
+            // Files another checkout ran the build script with, known to
+            // match (see `shared_units`), need no mtime check.
             LocalFingerprint::RerunIfChanged { output, paths } => Ok(find_stale_file(
                 mtime_cache,
                 checksum_cache,
                 &build_root.join(output),
-                paths.iter().map(|p| (pkg_root.join(p), None)),
+                paths
+                    .iter()
+                    .map(|p| pkg_root.join(p))
+                    .filter(|p| !shared_files.is_some_and(|s| s.contains(p)))
+                    .map(|p| (p, None)),
                 FingerprintMethod::Mtime,
             )),
 

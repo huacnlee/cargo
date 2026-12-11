@@ -513,6 +513,10 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
     let capture_rusage = bcx.capture_rusage();
     let (prev_output, prev_script_out_dir) = prev_build_output(build_runner, unit);
     let metadata_hash = build_runner.get_run_build_script_metadata(unit);
+    let shared_record = build_runner
+        .shared_units
+        .as_ref()
+        .and_then(|s| s.script_record(unit, &build_runner.files().build_unit_dir(unit)));
 
     paths::create_dir_all(&script_dir)?;
     paths::create_dir_all(&script_out_dir)?;
@@ -681,14 +685,21 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
         // This is also the location where we provide feedback into the build
         // state informing what variables were discovered via our script as
         // well.
-        paths::write(&run_files.stdout, &output.stdout)?;
+        let stdout = match &shared_record {
+            Some(record) => record.relativize(&output.stdout),
+            None => output.stdout,
+        };
+        paths::write(&run_files.stdout, &stdout)?;
         // This mtime shift allows Cargo to detect if a source file was
         // modified in the middle of the build.
-        paths::set_file_time_no_err(run_files.stdout, timestamp);
+        paths::set_file_time_no_err(&run_files.stdout, timestamp);
         paths::write(&run_files.stderr, &output.stderr)?;
         paths::write(&run_files.root_output, paths::path2bytes(&script_out_dir)?)?;
+        if let Some(record) = &shared_record {
+            record.write(&stdout, &script_out_dir, timestamp)?;
+        }
         let parsed_output = BuildOutput::parse(
-            &output.stdout,
+            &stdout,
             library_name,
             &pkg_descr,
             &script_out_dir,

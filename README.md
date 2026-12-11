@@ -169,10 +169,13 @@ directories (2.3 GB and 0.4 GB) plus the shared dependencies (2.2 GB).
   by the content of its files instead of the checkout it is in, so a new
   worktree of the same commit reuses every crate another worktree built, and
   switching back to a branch reuses what it built before. Editing a test or a
-  binary rebuilds only that target. Crates with a build script, and crates
-  that read their own path (`env!("CARGO_MANIFEST_DIR")`), still build per
-  worktree. Worktrees also share rustc's incremental caches, so the first
-  edit in a new worktree is incremental too. For this rustc records `.` as
+  binary rebuilds only that target. A build script's run is shared too when
+  its output does not name the checkout and it prints `rerun-if-*`: another
+  worktree compares the files its `rerun-if-changed` names by content. Crates
+  whose build script names the checkout, and crates that read their own path
+  (`env!("CARGO_MANIFEST_DIR")`), still build per worktree. Worktrees also
+  share rustc's incremental caches, so the first edit in a new worktree is
+  incremental too. For this rustc records `.` as
   the compile directory (`-Zremap-cwd-prefix=.`; on stable through
   `RUSTC_BOOTSTRAP=1` with no `#![feature]` allowed), so start a debugger
   from the workspace root.

@@ -41,6 +41,12 @@ fn uses_unit_local_build_script_out_dir(unit: &Unit) -> bool {
 #[derive(Copy, Clone, Hash, Eq, PartialEq, Ord, PartialOrd)]
 pub struct UnitHash(u64);
 
+impl UnitHash {
+    pub fn new(hash: u64) -> UnitHash {
+        UnitHash(hash)
+    }
+}
+
 impl fmt::Display for UnitHash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:016x}", self.0)
@@ -1021,7 +1027,12 @@ fn compute_metadata(
     }
 
     let c_metadata = UnitHash(Hasher::finish(&c_metadata_hasher));
-    let unit_id = UnitHash(Hasher::finish(&unit_id_hasher));
+    let mut unit_id = UnitHash(Hasher::finish(&unit_id_hasher));
+    if let Some(shared_units) = &build_runner.shared_units
+        && content_hash.is_some()
+    {
+        unit_id = shared_units.variant_id(unit, unit_id);
+    }
 
     Metadata {
         unit_id,

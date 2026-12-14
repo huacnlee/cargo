@@ -516,7 +516,7 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
     let shared_record = build_runner
         .shared_units
         .as_ref()
-        .and_then(|s| s.script_record(unit, &build_runner.files().build_unit_dir(unit)));
+        .and_then(|s| s.script_record(unit, build_runner.files().metadata(unit).unit_id()));
 
     paths::create_dir_all(&script_dir)?;
     paths::create_dir_all(&script_out_dir)?;
@@ -695,9 +695,6 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
         paths::set_file_time_no_err(&run_files.stdout, timestamp);
         paths::write(&run_files.stderr, &output.stderr)?;
         paths::write(&run_files.root_output, paths::path2bytes(&script_out_dir)?)?;
-        if let Some(record) = &shared_record {
-            record.write(&stdout, &script_out_dir, timestamp)?;
-        }
         let parsed_output = BuildOutput::parse(
             &stdout,
             library_name,
@@ -708,6 +705,15 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
             &targets,
             &msrv,
         )?;
+        if let Some(record) = &shared_record {
+            record.write(
+                &stdout,
+                &parsed_output.rerun_if_changed,
+                &parsed_output.rerun_if_env_changed,
+                &script_out_dir,
+                timestamp,
+            )?;
+        }
 
         if json_messages {
             emit_build_output(state, &parsed_output, script_out_dir.as_path(), id)?;

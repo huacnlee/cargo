@@ -27,36 +27,37 @@
 //!   unit marked `bound` or `unverified`; the one that built an `unverified`
 //!   unit checks all its files by mtime.
 //!
-//! * A build script is keyed like the other targets, and its run is shared
-//!   when its output does not depend on the checkout. After it runs,
-//!   [`ScriptRecord::write`] marks it `bound` if a line of its output other
-//!   than a `rerun-if-changed` inside the workspace, or a file in its
-//!   `OUT_DIR`, names the checkout, or if it prints no `rerun-if-*` (Cargo
-//!   then watches the package's mtimes). Otherwise it records a hash of the
-//!   files its `rerun-if-changed` names inside the workspace, which another
-//!   checkout compares instead of their mtimes. `rerun-if-changed` paths in
-//!   the workspace are stored relative to the package, so the run's
-//!   fingerprint is the same in every checkout. A package whose build script
-//!   was found bound keeps the checkout in its hash from the next build on
-//!   (`.cargo-bound/` in the build-dir), as all were before.
+//! * A build script run depends on more than the package's files: what it
+//!   prints tells on what. [`ScriptRecord::write`] records the files and
+//!   environment variables its `rerun-if-*` name with a hash of their
+//!   content, or that the run belongs to this checkout (see there for when).
+//! * Such a record is the unit's [`Variant`]. [`SharedUnits::variant_id`]
+//!   follows it when computing the `unit_id`: the first variant of a unit
+//!   has the plain hash, and a checkout that does not match it mixes its own
+//!   content, or itself, into the hash. So the variants live side by side,
+//!   with those of every unit that depends on them, and checkouts that differ
+//!   do not rebuild each other's. The same goes for `bound` crates.
 //!
 //! Units of `rustdoc` keep the checkout in their hash: their output may
 //! depend on the checkout in ways Cargo does not see.
 //! `CARGO_SHARE_WORKSPACE_UNITS=0` turns this off.
 
 use std::collections::hash_map::Entry;
+use std::ffi::OsString;
 use std::fs;
 use std::hash::{Hash, Hasher};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context as _;
 use cargo_util::paths;
 use filetime::FileTime;
+use serde::{Deserialize, Serialize};
 use tracing::debug;
 
-use crate::compiler::fingerprint;
-use crate::compiler::{BuildContext, CompileMode, Unit};
+use crate::compiler::fingerprint::{self, LocalFingerprint};
+use crate::compiler::{BuildContext, CompileMode, Unit, UnitHash};
 use crate::util::GlobalContext;
 use crate::util::{CargoResult, StableHasher, short_hash};
 use crate::workspace::{Package, PackageId, Target};
@@ -70,13 +71,39 @@ const BOUND: &str = "bound";
 /// Second line of [`MARKER`] for a unit whose package files changed while it
 /// was built: it may not match its hash.
 const UNVERIFIED: &str = "unverified";
-/// Second line of [`MARKER`] for a build script run any checkout can reuse
-/// when the files it watches hash to the rest of the line. Those files
-/// follow, one per line, relative to the package.
-const INPUTS: &str = "inputs ";
-/// Directory of the build-dir holding a file per package whose build script
-/// was found bound to the checkout.
-const BOUND_DIR: &str = ".cargo-bound";
+/// Directory of the build-dir with the [`Variant`] each unit that has one was
+/// built as, by `unit_id`. Not in the unit's directory, so that a unit's
+/// other variants keep their ids when it is collected.
+pub const VARIANTS_DIR: &str = ".cargo-variants";
+
+/// What a unit was built from besides the files it is keyed by.
+#[derive(Serialize, Deserialize)]
+struct Variant {
+    checkout: String,
+    /// `None` if only `checkout` may use the unit.
+    inputs: Option<Inputs>,
+}
+
+/// What a build script's `rerun-if-*` name, and the hash of its content.
+#[derive(Serialize, Deserialize)]
+struct Inputs {
+    /// Relative to the package.
+    files: Vec<PathBuf>,
+    env: Vec<String>,
+    hash: u64,
+}
+
+impl Variant {
+    fn read(path: &Path) -> Option<Variant> {
+        serde_json::from_slice(&fs::read(path).ok()?).ok()
+    }
+
+    fn write(&self, path: &Path) -> CargoResult<()> {
+        paths::create_dir_all(path.parent().expect("a variant is in a directory"))?;
+        // Other Cargos read it without a lock.
+        paths::write_atomic(path, serde_json::to_vec(self)?)
+    }
+}
 
 /// Environment variables Cargo sets to a path inside the checkout.
 fn names_checkout_path(key: &str) -> bool {
@@ -144,10 +171,10 @@ pub struct UnitContent {
 pub struct SharedUnits {
     /// Identifies this checkout: a hash of the workspace root.
     checkout: String,
-    /// The workspace root, as given and canonical.
+    /// The root of the checkout, as given and canonical.
     roots: Arc<[PathBuf]>,
-    /// See [`BOUND_DIR`].
-    bound_dir: PathBuf,
+    variants_dir: PathBuf,
+    env_config: Arc<HashMap<String, OsString>>,
     targets: HashMap<(PackageId, Target), UnitContent>,
 }
 
@@ -163,12 +190,11 @@ impl SharedUnits {
             return Ok(None);
         };
         let checkout = checkout_key(root);
-        let roots: Arc<[PathBuf]> = Arc::new([bcx.ws.root().to_path_buf(), root.to_path_buf()]);
-        let bound_dir = bcx.ws.build_dir().into_path_unlocked().join(BOUND_DIR);
+        let roots = Arc::from([checkout_root(bcx.ws.root()), checkout_root(root)]);
+        let variants_dir = bcx.ws.build_dir().into_path_unlocked().join(VARIANTS_DIR);
 
         // The hash of each file of each eligible package.
-        let mut packages: HashMap<PackageId, Option<(FileTime, Vec<(PathBuf, u64)>)>> =
-            HashMap::default();
+        let mut packages: HashMap<PackageId, (FileTime, Vec<(PathBuf, u64)>)> = HashMap::default();
         let mut targets = HashMap::default();
         for unit in bcx.unit_graph.keys() {
             let id = unit.pkg.package_id();
@@ -176,18 +202,9 @@ impl SharedUnits {
             if unit.is_std || !id.source_id().is_path() || targets.contains_key(&key) {
                 continue;
             }
-            let files = match packages.entry(id) {
+            let (hashed_at, files) = match packages.entry(id) {
                 Entry::Occupied(e) => e.into_mut(),
-                Entry::Vacant(e) => {
-                    e.insert(if bound_file(&bound_dir, &roots[0], &unit.pkg).exists() {
-                        None
-                    } else {
-                        Some(hash_files(&unit.pkg, gctx)?)
-                    })
-                }
-            };
-            let Some((hashed_at, files)) = files else {
-                continue;
+                Entry::Vacant(e) => e.insert(hash_files(&unit.pkg, gctx)?),
             };
             let own = files
                 .iter()
@@ -213,7 +230,8 @@ impl SharedUnits {
         Ok(Some(SharedUnits {
             checkout,
             roots,
-            bound_dir,
+            variants_dir,
+            env_config: Arc::clone(gctx.env_config()?),
             targets,
         }))
     }
@@ -236,31 +254,58 @@ impl SharedUnits {
         }
     }
 
+    /// The `unit_id` of this checkout's variant of a content-keyed unit, given
+    /// the hash `id` of everything else it depends on.
+    pub fn variant_id(&self, unit: &Unit, mut id: UnitHash) -> UnitHash {
+        loop {
+            let path = self.variant_path(id);
+            let Some(variant) = Variant::read(&path) else {
+                return id;
+            };
+            // Keeps it from being collected, see `build_dir_gc`.
+            let _ = filetime::set_file_mtime(&path, FileTime::now());
+            let ours = match &variant.inputs {
+                Some(inputs) => {
+                    let ours = hash_inputs(
+                        unit.pkg.root(),
+                        &inputs.files,
+                        &inputs.env,
+                        &self.env_config,
+                    );
+                    if ours == Some(inputs.hash) {
+                        return id;
+                    }
+                    ours
+                }
+                None if variant.checkout == self.checkout => return id,
+                None => None,
+            };
+            let mut hasher = StableHasher::new();
+            id.hash(&mut hasher);
+            match ours {
+                Some(ours) => ours.hash(&mut hasher),
+                None => self.checkout.hash(&mut hasher),
+            }
+            id = UnitHash::new(Hasher::finish(&hasher));
+        }
+    }
+
+    fn variant_path(&self, id: UnitHash) -> PathBuf {
+        self.variants_dir.join(id.to_string())
+    }
+
     /// How the freshness check may treat a content-keyed unit built in
     /// `unit_dir`.
-    pub fn reuse(&self, unit: &Unit, unit_dir: &Path) -> Option<Reuse> {
+    pub fn reuse(&self, unit: &Unit, id: UnitHash, unit_dir: &Path) -> Option<Reuse> {
+        if unit.mode.is_run_custom_build() {
+            return self.reuse_script_run(unit, id);
+        }
         let content = self.content(unit)?;
         let marker = unit_dir.join(MARKER);
         let text = fs::read_to_string(&marker).unwrap_or_default();
         let mut lines = text.lines();
         let builder = lines.next().unwrap_or("");
         let ours = builder == self.checkout;
-        if unit.mode.is_run_custom_build() {
-            return Some(match lines.next().and_then(|l| l.strip_prefix(INPUTS)) {
-                _ if builder.is_empty() => Reuse::Rebuild(marker),
-                _ if ours => Reuse::Mtime,
-                Some(hash) => {
-                    let inputs = lines.map(|l| unit.pkg.root().join(l)).collect::<Vec<_>>();
-                    match hash_inputs(&inputs, None) {
-                        Ok((h, _)) if h.to_string() == hash => {
-                            Reuse::Content(Arc::new(inputs.into_iter().collect()))
-                        }
-                        _ => Reuse::Rebuild(marker),
-                    }
-                }
-                None => Reuse::Rebuild(marker),
-            });
-        }
         Some(match lines.next() {
             _ if builder.is_empty() => Reuse::Rebuild(marker),
             Some(UNVERIFIED) if ours => Reuse::Mtime,
@@ -270,11 +315,39 @@ impl SharedUnits {
         })
     }
 
+    fn reuse_script_run(&self, unit: &Unit, id: UnitHash) -> Option<Reuse> {
+        self.content(unit)?;
+        let path = self.variant_path(id);
+        // `variant_id` chose the unit, but another Cargo may have run the
+        // script in it since.
+        Some(match Variant::read(&path) {
+            Some(Variant {
+                inputs: Some(inputs),
+                ..
+            }) if hash_inputs(
+                unit.pkg.root(),
+                &inputs.files,
+                &inputs.env,
+                &self.env_config,
+            ) == Some(inputs.hash) =>
+            {
+                let files = inputs.files.iter().map(|f| unit.pkg.root().join(f));
+                Reuse::Content(Arc::new(files.collect()))
+            }
+            Some(Variant {
+                inputs: None,
+                checkout,
+            }) if checkout == self.checkout => Reuse::Mtime,
+            _ => Reuse::Rebuild(path),
+        })
+    }
+
     /// What to record about the unit once rustc has built it.
-    pub fn record(&self, unit: &Unit, unit_dir: &Path) -> Option<Record> {
+    pub fn record(&self, unit: &Unit, id: UnitHash, unit_dir: &Path) -> Option<Record> {
         let content = self.content(unit)?;
         Some(Record {
             marker: unit_dir.join(MARKER),
+            variant: self.variant_path(id),
             checkout: self.checkout.clone(),
             files: Arc::clone(&content.files),
             hashed_at: content.hashed_at,
@@ -282,22 +355,26 @@ impl SharedUnits {
     }
 
     /// What to record about a build script run once it is done.
-    pub fn script_record(&self, unit: &Unit, unit_dir: &Path) -> Option<ScriptRecord> {
+    pub fn script_record(&self, unit: &Unit, id: UnitHash) -> Option<ScriptRecord> {
         self.content(unit)?;
         Some(ScriptRecord {
-            marker: unit_dir.join(MARKER),
+            variant: self.variant_path(id),
             checkout: self.checkout.clone(),
             roots: Arc::clone(&self.roots),
             pkg_root: unit.pkg.root().to_path_buf(),
-            bound_file: bound_file(&self.bound_dir, &self.roots[0], &unit.pkg),
+            env_config: Arc::clone(&self.env_config),
         })
     }
 }
 
-/// The file in [`BOUND_DIR`] recording that `pkg`'s build script is bound.
-fn bound_file(bound_dir: &Path, ws_root: &Path, pkg: &Package) -> PathBuf {
-    let dir = pkg.root().strip_prefix(ws_root).unwrap_or(pkg.root());
-    bound_dir.join(format!("{}-{}", pkg.name(), short_hash(&dir)))
+/// The root of the Git checkout `ws_root` is in, or `ws_root` itself. A build
+/// script may name files of the checkout above the workspace.
+fn checkout_root(ws_root: &Path) -> PathBuf {
+    ws_root
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .unwrap_or(ws_root)
+        .to_path_buf()
 }
 
 /// Hashes the files of a path package.
@@ -317,31 +394,47 @@ fn hash_files(pkg: &Package, gctx: &GlobalContext) -> CargoResult<(FileTime, Vec
     Ok((hashed_at, files))
 }
 
-/// Hashes the files `inputs` name, walking directories, and tells whether
-/// one changed at or after `since`.
-fn hash_inputs(inputs: &[PathBuf], since: Option<FileTime>) -> CargoResult<(u64, bool)> {
+/// Hashes what a build script watches: `files`, relative to `pkg_root`, with
+/// everything in those that are directories, and the variables `env`.
+///
+/// `None` if their content does not tell whether the script has to run again:
+/// one is missing (Cargo then runs it on every build) or cannot be read, or is
+/// Git's, whose files stand for the state of the checkout.
+fn hash_inputs(
+    pkg_root: &Path,
+    files: &[PathBuf],
+    env: &[String],
+    env_config: &Arc<HashMap<String, OsString>>,
+) -> Option<u64> {
+    let is_git = |path: &Path| path.components().any(|c| c.as_os_str() == ".git");
     let mut hasher = StableHasher::new();
-    let mut changed = false;
-    for input in inputs {
-        let mut files = walkdir::WalkDir::new(input)
-            .sort_by_file_name()
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file())
-            .peekable();
-        if files.peek().is_none() {
-            // Missing: a later file there must not look like this run's.
-            input.exists().hash(&mut hasher);
+    for file in files {
+        if is_git(file) {
+            return None;
         }
-        for entry in files {
-            entry.path().strip_prefix(input).unwrap().hash(&mut hasher);
-            paths::read_bytes(entry.path())?.hash(&mut hasher);
-            if let Some(since) = since {
-                changed |= paths::mtime(entry.path()).map_or(true, |m| m >= since);
+        file.hash(&mut hasher);
+        let path = pkg_root.join(file);
+        // Links are followed, as Cargo's mtime check does.
+        for entry in walkdir::WalkDir::new(&path)
+            .follow_links(true)
+            .sort_by_file_name()
+        {
+            let entry = entry.ok()?;
+            let inside = entry.path().strip_prefix(&path).ok()?;
+            if is_git(inside) {
+                return None;
+            }
+            inside.hash(&mut hasher);
+            entry.file_type().is_file().hash(&mut hasher);
+            if entry.file_type().is_file() {
+                fs::read(entry.path()).ok()?.hash(&mut hasher);
             }
         }
     }
-    Ok((Hasher::finish(&hasher), changed))
+    for key in env {
+        LocalFingerprint::from_env(key, env_config).hash(&mut hasher);
+    }
+    Some(Hasher::finish(&hasher))
 }
 
 /// Whether `file` may be read when compiling `target`: it is not the root of
@@ -386,6 +479,7 @@ pub enum Reuse {
 
 pub struct Record {
     marker: PathBuf,
+    variant: PathBuf,
     checkout: String,
     files: Arc<HashSet<PathBuf>>,
     hashed_at: FileTime,
@@ -407,6 +501,15 @@ impl Record {
         if let Some(state) = state {
             text.push('\n');
             text.push_str(state);
+        }
+        match state {
+            Some(BOUND) => Variant {
+                checkout: self.checkout.clone(),
+                inputs: None,
+            }
+            .write(&self.variant)?,
+            _ if self.variant.exists() => paths::remove_file(&self.variant)?,
+            _ => {}
         }
         paths::write(&self.marker, text)
     }
@@ -448,118 +551,169 @@ impl Record {
 
 /// See [`SharedUnits::script_record`].
 pub struct ScriptRecord {
-    marker: PathBuf,
+    variant: PathBuf,
     checkout: String,
     roots: Arc<[PathBuf]>,
     pkg_root: PathBuf,
-    bound_file: PathBuf,
+    env_config: Arc<HashMap<String, OsString>>,
 }
 
 impl ScriptRecord {
-    /// The `rerun-if-changed` path of a `cargo:` output line relative to the
-    /// package, if it is in the workspace.
-    fn input(&self, line: &str) -> Option<PathBuf> {
-        let rest = line
-            .strip_prefix("cargo::")
-            .or(line.strip_prefix("cargo:"))?;
-        let path = self.pkg_root.join(rest.strip_prefix("rerun-if-changed=")?);
-        let rel = self.roots.iter().find_map(|r| path.strip_prefix(r).ok())?;
-        pathdiff::diff_paths(self.roots[0].join(rel), &self.pkg_root)
+    /// `path` relative to the package, if it is absolute and in the checkout.
+    fn relative(&self, path: &Path) -> Option<PathBuf> {
+        if !path.is_absolute() {
+            return None;
+        }
+        if let Ok(path) = path.strip_prefix(&self.pkg_root) {
+            return Some(path.to_path_buf());
+        }
+        let path = paths::normalize_path(path);
+        let inside = self.roots.iter().find_map(|r| path.strip_prefix(r).ok())?;
+        pathdiff::diff_paths(self.roots[0].join(inside), &self.pkg_root)
     }
 
     /// The build script's `stdout`, with `rerun-if-changed` paths in the
-    /// workspace made relative to the package: absolute ones would tie the
+    /// checkout made relative to the package: absolute ones would tie the
     /// run's fingerprint to the checkout.
     pub fn relativize(&self, stdout: &[u8]) -> Vec<u8> {
-        let Ok(text) = std::str::from_utf8(stdout) else {
-            return stdout.to_vec();
+        let mut out = Vec::with_capacity(stdout.len());
+        for line in stdout.split_inclusive(|b| *b == b'\n') {
+            let relative = std::str::from_utf8(line).ok().and_then(|line| {
+                let line = line.trim();
+                let (key, path) = line.split_once('=')?;
+                if !matches!(key, "cargo:rerun-if-changed" | "cargo::rerun-if-changed") {
+                    return None;
+                }
+                let path = self.relative(Path::new(path))?;
+                Some(format!("{key}={}\n", path.to_str()?))
+            });
+            match relative {
+                Some(line) => out.extend(line.into_bytes()),
+                None => out.extend(line),
+            }
+        }
+        out
+    }
+
+    /// Records what the run `started` depends on, given what it printed
+    /// (after [`Self::relativize`]).
+    ///
+    /// It belongs to this checkout if
+    /// * it printed no `rerun-if-*`: Cargo then watches the package's mtimes,
+    /// * it watches a file outside of the checkout, like the Git directory of
+    ///   a linked worktree, or one [`hash_inputs`] cannot vouch for,
+    /// * it watches a file that changed while it ran, or
+    /// * its output, or a file it left in `OUT_DIR`, names the checkout.
+    pub fn write(
+        &self,
+        stdout: &[u8],
+        rerun_if_changed: &[PathBuf],
+        rerun_if_env_changed: &[String],
+        out_dir: &Path,
+        started: FileTime,
+    ) -> CargoResult<()> {
+        let in_checkout = |file: &PathBuf| {
+            let path = paths::normalize_path(&self.pkg_root.join(file));
+            file.is_relative() && self.roots.iter().any(|r| path.starts_with(r))
         };
-        let mut out = String::with_capacity(text.len());
-        for line in text.split_inclusive('\n') {
-            let trimmed = line.trim_end();
-            match self
-                .input(trimmed)
-                .and_then(|p| p.to_str().map(str::to_owned))
-            {
-                Some(rel) => {
-                    let prefix = &trimmed[..trimmed.find("rerun-if-changed=").unwrap()];
-                    out.push_str(prefix);
-                    out.push_str("rerun-if-changed=");
-                    out.push_str(&rel);
-                    out.push_str(&line[trimmed.len()..]);
-                }
-                None => out.push_str(line),
-            }
+        let watches = !rerun_if_changed.is_empty() || !rerun_if_env_changed.is_empty();
+        let shared = watches
+            && rerun_if_changed.iter().all(in_checkout)
+            && !names_any(stdout, &self.roots).unwrap_or(true)
+            && !dir_names_any(out_dir, &self.roots).unwrap_or(true);
+        let inputs = shared
+            .then(|| {
+                hash_inputs(
+                    &self.pkg_root,
+                    rerun_if_changed,
+                    rerun_if_env_changed,
+                    &self.env_config,
+                )
+            })
+            .flatten()
+            .filter(|_| {
+                rerun_if_changed.iter().all(|file| {
+                    paths::mtime_recursive(&self.pkg_root.join(file)).is_ok_and(|m| m < started)
+                })
+            })
+            .map(|hash| Inputs {
+                files: rerun_if_changed.to_vec(),
+                env: rerun_if_env_changed.to_vec(),
+                hash,
+            });
+        if inputs.is_none() {
+            debug!("{} is bound to this checkout", self.variant.display());
         }
-        out.into_bytes()
+        Variant {
+            checkout: self.checkout.clone(),
+            inputs,
+        }
+        .write(&self.variant)
     }
+}
 
-    /// Writes `<unit>/.cargo-checkout` once the build script ran, `started`,
-    /// and printed `stdout` (after [`Self::relativize`]).
-    pub fn write(&self, stdout: &[u8], out_dir: &Path, started: FileTime) -> CargoResult<()> {
-        let text = String::from_utf8_lossy(stdout);
-        let mut inputs = Vec::new();
-        let mut watches = false;
-        let mut bound = !self.out_dir_is_free(out_dir)?;
-        for line in text.lines().map(str::trim_end) {
-            if let Some(input) = self.input(line) {
-                inputs.push(input);
-                watches = true;
-                continue;
-            }
-            watches |= line.contains("rerun-if-changed=") || line.contains("rerun-if-env-changed=");
-            bound |= self.names_checkout(line.as_bytes());
-        }
-        // Without `rerun-if-*` Cargo watches the package's mtimes.
-        bound |= !watches;
-        let mut text = self.checkout.clone();
-        if bound {
-            debug!("{} is bound to this checkout", self.marker.display());
-            paths::create_dir_all(self.bound_file.parent().unwrap())?;
-            paths::write(&self.bound_file, "")?;
-            text.push('\n');
-            text.push_str(BOUND);
+/// Whether a file or link in `dir` names one of `roots`.
+fn dir_names_any(dir: &Path, roots: &[PathBuf]) -> CargoResult<bool> {
+    for entry in walkdir::WalkDir::new(dir) {
+        let entry = entry?;
+        let found = if entry.path_is_symlink() {
+            let target = fs::read_link(entry.path())?;
+            names_any(target.to_string_lossy().as_bytes(), roots)?
+        } else if entry.file_type().is_file() {
+            names_any(fs::File::open(entry.path())?, roots)?
         } else {
-            let abs = inputs
-                .iter()
-                .map(|p| self.pkg_root.join(p))
-                .collect::<Vec<_>>();
-            let (hash, changed) = hash_inputs(&abs, Some(started))?;
-            if changed {
-                text.push('\n');
-                text.push_str(UNVERIFIED);
-            } else {
-                text.push_str(&format!("\n{INPUTS}{hash}"));
-                for input in &inputs {
-                    text.push('\n');
-                    text.push_str(&input.to_string_lossy());
-                }
+            false
+        };
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `text` names one of `roots`, however the path is written: `\` may
+/// be escaped, as in the string literals of generated code, or be a `/`.
+fn names_any(mut text: impl Read, roots: &[PathBuf]) -> std::io::Result<bool> {
+    // Any run of separators becomes one `/`.
+    fn normalize(bytes: &[u8], out: &mut Vec<u8>) {
+        for &byte in bytes {
+            match byte {
+                b'/' | b'\\' if out.last() == Some(&b'/') => {}
+                b'/' | b'\\' => out.push(b'/'),
+                _ if cfg!(windows) => out.push(byte.to_ascii_lowercase()),
+                _ => out.push(byte),
             }
         }
-        paths::write(&self.marker, text)
     }
-
-    fn names_checkout(&self, bytes: &[u8]) -> bool {
-        self.roots.iter().any(|root| {
-            let root = root.to_string_lossy();
-            memchr::memmem::find(bytes, root.as_bytes()).is_some()
+    let roots = roots
+        .iter()
+        .map(|root| {
+            let mut out = Vec::new();
+            normalize(root.to_string_lossy().as_bytes(), &mut out);
+            out
         })
-    }
+        .collect::<Vec<_>>();
+    let longest = roots.iter().map(Vec::len).max().unwrap_or(0);
 
-    /// Whether no file the build script left in `OUT_DIR` names the checkout.
-    // Reads every file in `OUT_DIR`; native builds there are bound
-    // anyway (object files name their sources), so this only costs time.
-    fn out_dir_is_free(&self, out_dir: &Path) -> CargoResult<bool> {
-        for entry in walkdir::WalkDir::new(out_dir)
-            .into_iter()
-            .filter_map(|e| e.ok())
+    // A chunk at a time, keeping the end of the last one: files in `OUT_DIR`
+    // can be large.
+    let mut chunk = vec![0; 64 * 1024];
+    let mut window = Vec::new();
+    loop {
+        let read = match text.read(&mut chunk) {
+            Ok(0) => return Ok(false),
+            Ok(read) => read,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        normalize(&chunk[..read], &mut window);
+        if roots
+            .iter()
+            .any(|root| memchr::memmem::find(&window, root).is_some())
         {
-            if entry.file_type().is_file() && self.names_checkout(&paths::read_bytes(entry.path())?)
-            {
-                return Ok(false);
-            }
+            return Ok(true);
         }
-        Ok(true)
+        window.drain(..window.len().saturating_sub(longest));
     }
 }
 
@@ -568,6 +722,25 @@ mod tests {
     use super::*;
     use crate::compiler::CrateType;
     use crate::workspace::Edition;
+
+    #[test]
+    fn names_of_a_checkout() {
+        let windows = [PathBuf::from(r"C:\Users\me\wt")];
+        let unix = [PathBuf::from("/home/me/wt")];
+        let names = |text: &str, roots: &[PathBuf]| names_any(text.as_bytes(), roots).unwrap();
+        assert!(names(r"ROOT=C:\Users\me\wt\src", &windows));
+        assert!(names(r#"include!("C:\\Users\\me\\wt\\a.rs")"#, &windows));
+        assert!(names(r#"include!("C:/Users/me/wt/a.rs")"#, &windows));
+        assert!(names(r"\\?\C:\Users\me\wt\a.rs", &windows));
+        assert!(!names(r"C:\Users\me\other\a.rs", &windows));
+        assert!(names("ROOT=/home/me/wt", &unix));
+        assert!(!names("ROOT=/home/me", &unix));
+        // Across the boundary of two chunks.
+        for pad in 64 * 1024 - 12..64 * 1024 + 2 {
+            let text = format!("{}/home/me/wt/a.rs", "x".repeat(pad));
+            assert!(names(&text, &unix), "{pad}");
+        }
+    }
 
     #[test]
     fn files_of_a_target() {

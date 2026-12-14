@@ -19,8 +19,8 @@
 //!
 //! ```rust,no_run
 //! use cargo_test_support::prelude::*;
-//! use cargo_test_support::str;
 //! use cargo_test_support::project;
+//! use cargo_test_support::str;
 //!
 //! #[cargo_test]
 //! fn some_test() {
@@ -116,12 +116,13 @@ pub mod publish;
 pub mod registry;
 
 pub mod prelude {
+    pub use snapbox::IntoData;
+
     pub use crate::ArgLineCommandExt;
     pub use crate::ChannelChangerCommandExt;
     pub use crate::TestEnvCommandExt;
     pub use crate::cargo_test;
     pub use crate::paths::CargoPathExt;
-    pub use snapbox::IntoData;
 }
 
 /*
@@ -686,9 +687,9 @@ impl Execs {
     /// # Examples
     ///
     /// ```no_run
+    /// use cargo_test_support::execs;
     /// use cargo_test_support::prelude::*;
     /// use cargo_test_support::str;
-    /// use cargo_test_support::execs;
     ///
     /// execs().with_stdout_data(str![r#"
     /// Hello world!
@@ -697,9 +698,9 @@ impl Execs {
     ///
     /// Non-deterministic compiler output
     /// ```no_run
+    /// use cargo_test_support::execs;
     /// use cargo_test_support::prelude::*;
     /// use cargo_test_support::str;
-    /// use cargo_test_support::execs;
     ///
     /// execs().with_stdout_data(str![r#"
     /// [COMPILING] foo
@@ -709,9 +710,9 @@ impl Execs {
     ///
     /// jsonlines
     /// ```no_run
+    /// use cargo_test_support::execs;
     /// use cargo_test_support::prelude::*;
     /// use cargo_test_support::str;
-    /// use cargo_test_support::execs;
     ///
     /// execs().with_stdout_data(str![r#"
     /// [
@@ -745,9 +746,9 @@ impl Execs {
     /// # Examples
     ///
     /// ```no_run
+    /// use cargo_test_support::execs;
     /// use cargo_test_support::prelude::*;
     /// use cargo_test_support::str;
-    /// use cargo_test_support::execs;
     ///
     /// execs().with_stderr_data(str![r#"
     /// Hello world!
@@ -756,9 +757,9 @@ impl Execs {
     ///
     /// Non-deterministic compiler output
     /// ```no_run
+    /// use cargo_test_support::execs;
     /// use cargo_test_support::prelude::*;
     /// use cargo_test_support::str;
-    /// use cargo_test_support::execs;
     ///
     /// execs().with_stderr_data(str![r#"
     /// [COMPILING] foo
@@ -768,9 +769,9 @@ impl Execs {
     ///
     /// jsonlines
     /// ```no_run
+    /// use cargo_test_support::execs;
     /// use cargo_test_support::prelude::*;
     /// use cargo_test_support::str;
-    /// use cargo_test_support::execs;
     ///
     /// execs().with_stderr_data(str![r#"
     /// [
@@ -1131,24 +1132,24 @@ impl Execs {
             Ok(out) => {
                 self.match_output(out.status.code(), &out.stdout, &out.stderr)?;
                 return Ok(RawOutput {
+                    code: out.status.code(),
                     stdout: out.stdout,
                     stderr: out.stderr,
-                    code: out.status.code(),
                 });
             }
             Err(e) => {
                 if let Some(ProcessError {
+                    code,
                     stdout: Some(stdout),
                     stderr: Some(stderr),
-                    code,
                     ..
                 }) = e.downcast_ref::<ProcessError>()
                 {
                     self.match_output(*code, stdout, stderr)?;
                     return Ok(RawOutput {
+                        code: *code,
                         stdout: stdout.to_vec(),
                         stderr: stderr.to_vec(),
-                        code: *code,
                     });
                 }
                 bail!("could not exec process {}: {:?}", process, e)

@@ -908,7 +908,6 @@ unstable_cli_options!(
     hint_msrv: bool = ("Enable passing `package.rust-version` to rustc for lints"),
     host_config: bool = ("Enable the `[host]` section in the .cargo/config.toml file"),
     json_target_spec: bool = ("Enable `.json` target spec files"),
-    mem_stats: bool = ("Report peak memory usage per build unit in --timings output"),
     minimal_versions: bool = ("Resolve minimal dependency versions instead of maximum"),
     msrv_policy: bool = ("Enable rust-version aware policy within cargo"),
     mtime_on_use: bool = ("Configure Cargo to update the mtime of used files"),
@@ -931,10 +930,12 @@ unstable_cli_options!(
     script: bool = ("Enable support for single-file, `.rs` packages"),
     section_timings: bool = ("Enable support for extended compilation sections in --timings output"),
     separate_nightlies: bool,
+    shared_object_storage: bool = ("Enable shared object storage"),
     skip_rustdoc_fingerprint: bool,
     target_applies_to_host: bool = ("Enable the `target-applies-to-host` key in the .cargo/config.toml file"),
     term_graphics: bool = ("Enable the `term.graphics` key in the .cargo/config.toml file"),
     unstable_options: bool = ("Allow the usage of unstable options"),
+    version_availability: bool = ("Respect the `availability` field for version resolution"),
 );
 
 const STABILIZED_COMPILE_PROGRESS: &str = "The progress bar is now always \
@@ -1034,6 +1035,9 @@ const STABILIZED_MIN_PUBLISH_AGE: &str =
 
 const STABILIZED_TRIM_PATHS: &str = "The `trim-paths` profile option is now always available.";
 
+const STABILIZED_MEM_STATS: &str =
+    "Peak memory usage per unit is now always reported in `--timings` output.";
+
 fn deserialize_comma_separated_list<'de, D>(
     deserializer: D,
 ) -> Result<Option<Vec<String>>, D::Error>
@@ -1061,6 +1065,8 @@ pub struct GitFeatures {
     pub shallow_deps: bool,
     /// check out git dependencies with the `git` CLI
     pub checkout: bool,
+    /// resolve git references with the `git` CLI
+    pub resolve_ref: bool,
 }
 
 impl GitFeatures {
@@ -1069,11 +1075,17 @@ impl GitFeatures {
             shallow_index: true,
             shallow_deps: true,
             checkout: true,
+            resolve_ref: true,
         }
     }
 
     fn expecting() -> String {
-        let fields = ["`shallow-index`", "`shallow-deps`", "`checkout`"];
+        let fields = [
+            "`shallow-index`",
+            "`shallow-deps`",
+            "`checkout`",
+            "`resolve-ref`",
+        ];
         format!(
             "unstable 'git' only takes {} as valid inputs",
             fields.join(", ")
@@ -1138,6 +1150,7 @@ fn parse_git(it: impl Iterator<Item = impl AsRef<str>>) -> CargoResult<Option<Gi
         shallow_index,
         shallow_deps,
         checkout,
+        resolve_ref,
     } = &mut out;
 
     for e in it {
@@ -1145,6 +1158,7 @@ fn parse_git(it: impl Iterator<Item = impl AsRef<str>>) -> CargoResult<Option<Gi
             "shallow-index" => *shallow_index = true,
             "shallow-deps" => *shallow_deps = true,
             "checkout" => *checkout = true,
+            "resolve-ref" => *resolve_ref = true,
             _ => {
                 bail!(GitFeatures::expecting())
             }
@@ -1417,6 +1431,7 @@ impl CliUnstable {
             "cargo-lints" => stabilized_warn(k, "1.100", STABILIZED_CARGO_LINTS),
             "min-publish-age" => stabilized_warn(k, "1.100", STABILIZED_MIN_PUBLISH_AGE),
             "trim-paths" => stabilized_warn(k, "1.101", STABILIZED_TRIM_PATHS),
+            "mem-stats" => stabilized_warn(k, "1.103", STABILIZED_MEM_STATS),
 
             // Unstable features
             // Sorted alphabetically:
@@ -1455,7 +1470,6 @@ impl CliUnstable {
             "json-target-spec" => self.json_target_spec = parse_empty(k, v)?,
             "hint-msrv" => self.hint_msrv = parse_empty(k, v)?,
             "next-lockfile-bump" => self.next_lockfile_bump = parse_empty(k, v)?,
-            "mem-stats" => self.mem_stats = parse_empty(k, v)?,
             "minimal-versions" => self.minimal_versions = parse_empty(k, v)?,
             "msrv-policy" => self.msrv_policy = parse_empty(k, v)?,
             // can also be set in .cargo/config or with and ENV
@@ -1476,6 +1490,7 @@ impl CliUnstable {
             "sbom" => self.sbom = parse_empty(k, v)?,
             "section-timings" => self.section_timings = parse_empty(k, v)?,
             "separate-nightlies" => self.separate_nightlies = parse_empty(k, v)?,
+            "shared-object-storage" => self.shared_object_storage = parse_empty(k, v)?,
             "checksum-freshness" => self.checksum_freshness = parse_empty(k, v)?,
             "skip-rustdoc-fingerprint" => self.skip_rustdoc_fingerprint = parse_empty(k, v)?,
             "script" => self.script = parse_empty(k, v)?,
@@ -1483,6 +1498,7 @@ impl CliUnstable {
             "panic-immediate-abort" => self.panic_immediate_abort = parse_empty(k, v)?,
             "term-graphics" => self.term_graphics = parse_empty(k, v)?,
             "unstable-options" => self.unstable_options = parse_empty(k, v)?,
+            "version-availability" => self.version_availability = parse_empty(k, v)?,
             _ => bail!(
                 "\
             unknown `-Z` flag specified: {k}\n\n\

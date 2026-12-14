@@ -14,8 +14,6 @@ use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 
-use crate::prelude::*;
-use crate::utils::cargo_process;
 use cargo::GlobalContext;
 use cargo::util::cache_lock::CacheLockMode;
 use cargo::workspace::global_cache_tracker::{self, DeferredGlobalLastUse, GlobalCacheTracker};
@@ -30,6 +28,8 @@ use cargo_test_support::{
 use itertools::Itertools;
 
 use super::config::GlobalContextBuilder;
+use crate::prelude::*;
+use crate::utils::cargo_process;
 
 /// Helper to create a simple `foo` project which depends on a registry
 /// dependency called `bar`.
@@ -179,9 +179,8 @@ fn populate_cache(
 /// Returns an `Execs` that will run the rustup `cargo` proxy from the global
 /// system's cargo home directory.
 fn rustup_cargo() -> Execs {
-    // Modify the PATH to ensure that `cargo` and `rustc` comes from
-    // CARGO_HOME. This is necessary because cargo adds the "deps" directory
-    // into PATH on Windows, which points to the wrong cargo.
+    // Modify the PATH to ensure that `cargo` and `rustc` come from
+    // CARGO_HOME rather than a build output directory on Windows.
     let real_cargo_home_bin = Path::new(&std::env::var_os("CARGO_HOME").unwrap()).join("bin");
     let mut paths = vec![real_cargo_home_bin];
     paths.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
@@ -1295,7 +1294,7 @@ fn package_cache_lock_during_build() {
         .with_stderr_data(str![[r#"
 [UPDATING] `dummy-registry` index
 [LOCKING] 1 package to highest compatible version
-   [..]s DEBUG gc: unable to acquire mutate lock, auto gc disabled
+[ELAPSED]s DEBUG gc: unable to acquire mutate lock, auto gc disabled
 [CHECKING] bar v1.0.0
 [CHECKING] foo2 v0.1.0 ([ROOT]/foo2)
 [FINISHED] `dev` profile [unoptimized + full debuginfo] target(s) in [ELAPSED]s

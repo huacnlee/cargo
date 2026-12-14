@@ -1,5 +1,15 @@
 //! This module handles the locking logic during compilation.
 
+use std::{
+    fmt::{Display, Formatter},
+    path::PathBuf,
+    sync::RwLock,
+};
+
+use anyhow::bail;
+use cargo_util::collections::HashMap;
+use tracing::instrument;
+
 use crate::util::flock;
 use crate::{
     CargoResult,
@@ -7,17 +17,7 @@ use crate::{
     util::{FileLock, Filesystem},
 };
 
-use anyhow::bail;
-use cargo_util::collections::HashMap;
-use std::{
-    collections::hash_map::Entry,
-    fmt::{Display, Formatter},
-    fs::TryLockError,
-    path::PathBuf,
-    sync::{Mutex, RwLock},
-    time::Duration,
-};
-use tracing::instrument;
+use std::{collections::hash_map::Entry, fs::TryLockError, sync::Mutex, time::Duration};
 
 pub(super) const GC_LOCK_FILE: &str = ".cargo-gc-lock";
 

@@ -1,5 +1,3 @@
-use crate::command_prelude::*;
-
 use anyhow::anyhow;
 use anyhow::bail;
 use anyhow::format_err;
@@ -8,12 +6,13 @@ use cargo::ops;
 use cargo::util::IntoUrl;
 use cargo::util::VersionExt;
 use cargo::workspace::{GitReference, SourceId, Workspace};
+use cargo_util::paths;
 use cargo_util_schemas::manifest::PackageName;
 use cargo_util_schemas::manifest::ProfileName;
 use itertools::Itertools;
 use semver::VersionReq;
 
-use cargo_util::paths;
+use crate::command_prelude::*;
 
 pub fn cli() -> Command {
     subcommand("install")
@@ -92,14 +91,10 @@ pub fn cli() -> Command {
         )
         .arg_features()
         .arg_parallel()
-        .arg(
-            flag("debug", "Build in debug mode instead of release mode")
-                .conflicts_with("profile")
-                .help_heading(heading::COMPILATION_OPTIONS),
-        )
+        .arg_debug("Build in debug mode instead of release mode")
         .arg(
             flag("release", "")
-                .conflicts_with("profile")
+                .group(group::PROFILE)
                 .value_parser(clap::builder::UnknownArgumentValueParser::suggest(
                     "`--release` is the default for `cargo install`; instead `--debug` is supported",
                 ))

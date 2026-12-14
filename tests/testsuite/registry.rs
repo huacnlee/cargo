@@ -6,8 +6,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use crate::prelude::*;
-use crate::utils::cargo_process;
 use cargo::workspace::SourceId;
 use cargo_test_support::assert_deterministic_mtime;
 use cargo_test_support::paths::{self, ReadOnly};
@@ -17,6 +15,9 @@ use cargo_test_support::registry::{
 use cargo_test_support::{basic_manifest, project, str};
 use cargo_test_support::{git, t};
 use cargo_util::paths::remove_dir_all;
+
+use crate::prelude::*;
+use crate::utils::cargo_process;
 
 fn setup_http() -> TestRegistry {
     RegistryBuilder::new().http_index().build()
@@ -1270,6 +1271,722 @@ fn yanks_in_lockfiles_are_ok_with_new_dep(expected: impl IntoData) {
     );
 
     p.cargo("check").with_stderr_data(expected).run();
+}
+
+#[cargo_test]
+fn unavailable_are_not_used_http() {
+    let _server = setup_http();
+    unavailable_are_not_used();
+}
+
+#[cargo_test]
+fn unavailable_are_not_used_git() {
+    unavailable_are_not_used();
+}
+
+fn unavailable_are_not_used() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2015"
+                authors = []
+
+                [dependencies]
+                bar = "*"
+
+                [lints.cargo]
+                default = "allow"
+            "#,
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+
+    Package::new("baz", "0.0.1").publish();
+    Package::new("baz", "0.0.2")
+        .availability(Package::UNAVAILABLE)
+        .publish();
+    Package::new("bar", "0.0.1").dep("baz", "*").publish();
+    Package::new("bar", "0.0.2")
+        .dep("baz", "*")
+        .availability(Package::UNAVAILABLE)
+        .publish();
+
+    p.cargo("check")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[LOCKING] 2 packages to highest compatible versions
+[DOWNLOADING] crates ...
+[DOWNLOADED] ba[..] v0.0.1 (registry `dummy-registry`)
+[DOWNLOADED] ba[..] v0.0.1 (registry `dummy-registry`)
+[CHECKING] baz v0.0.1
+[CHECKING] bar v0.0.1
+[CHECKING] foo v0.0.1 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn unknown_availability_is_not_used_http() {
+    let _server = setup_http();
+    unknown_availability_is_not_used();
+}
+
+#[cargo_test]
+fn unknown_availability_is_not_used_git() {
+    unknown_availability_is_not_used();
+}
+
+fn unknown_availability_is_not_used() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2015"
+                authors = []
+
+                [dependencies]
+                bar = "*"
+
+                [lints.cargo]
+                default = "allow"
+            "#,
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+
+    Package::new("baz", "0.0.1").publish();
+    Package::new("baz", "0.0.2").availability("123").publish();
+    Package::new("bar", "0.0.1").dep("baz", "*").publish();
+    Package::new("bar", "0.0.2")
+        .dep("baz", "*")
+        .availability("123")
+        .publish();
+
+    p.cargo("check")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[LOCKING] 2 packages to highest compatible versions
+[DOWNLOADING] crates ...
+[DOWNLOADED] ba[..] v0.0.1 (registry `dummy-registry`)
+[DOWNLOADED] ba[..] v0.0.1 (registry `dummy-registry`)
+[CHECKING] baz v0.0.1
+[CHECKING] bar v0.0.1
+[CHECKING] foo v0.0.1 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn non_string_availability_is_not_used_http() {
+    let _server = setup_http();
+    non_string_availability_is_not_used();
+}
+
+#[cargo_test]
+fn non_string_availability_is_not_used_git() {
+    non_string_availability_is_not_used();
+}
+
+fn non_string_availability_is_not_used() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2015"
+                authors = []
+
+                [dependencies]
+                bar = "*"
+
+                [lints.cargo]
+                default = "allow"
+            "#,
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+
+    Package::new("baz", "0.0.1").publish();
+    Package::new("baz", "0.0.2").availability(123).publish();
+    Package::new("bar", "0.0.1").dep("baz", "*").publish();
+    Package::new("bar", "0.0.2")
+        .dep("baz", "*")
+        .availability(123)
+        .publish();
+
+    p.cargo("check")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[LOCKING] 2 packages to highest compatible versions
+[DOWNLOADING] crates ...
+[DOWNLOADED] ba[..] v0.0.1 (registry `dummy-registry`)
+[DOWNLOADED] ba[..] v0.0.1 (registry `dummy-registry`)
+[CHECKING] baz v0.0.1
+[CHECKING] bar v0.0.1
+[CHECKING] foo v0.0.1 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn explicit_available_is_used_http() {
+    let _server = setup_http();
+    explicit_available_is_used();
+}
+
+#[cargo_test]
+fn explicit_available_is_used_git() {
+    explicit_available_is_used();
+}
+
+fn explicit_available_is_used() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2015"
+                authors = []
+
+                [dependencies]
+                bar = "*"
+
+                [lints.cargo]
+                default = "allow"
+            "#,
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+
+    Package::new("baz", "0.0.1").publish();
+    Package::new("baz", "0.0.2")
+        .availability(Package::AVAILABLE)
+        .publish();
+    Package::new("bar", "0.0.1").dep("baz", "*").publish();
+    Package::new("bar", "0.0.2")
+        .dep("baz", "*")
+        .availability(Package::AVAILABLE)
+        .publish();
+
+    p.cargo("check")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[LOCKING] 2 packages to highest compatible versions
+[DOWNLOADING] crates ...
+[DOWNLOADED] ba[..] v0.0.2 (registry `dummy-registry`)
+[DOWNLOADED] ba[..] v0.0.2 (registry `dummy-registry`)
+[CHECKING] baz v0.0.2
+[CHECKING] bar v0.0.2
+[CHECKING] foo v0.0.1 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn unavailable_takes_precedence_over_yanked_when_not_used_http() {
+    let _server = setup_http();
+    unavailable_takes_precedence_over_yanked_when_not_used();
+}
+
+#[cargo_test]
+fn unavailable_takes_precedence_over_yanked_when_not_used_git() {
+    unavailable_takes_precedence_over_yanked_when_not_used();
+}
+
+fn unavailable_takes_precedence_over_yanked_when_not_used() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2015"
+                authors = []
+
+                [dependencies]
+                bar = "*"
+
+                [lints.cargo]
+                default = "allow"
+            "#,
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+
+    Package::new("baz", "0.0.1").publish();
+    Package::new("baz", "0.0.2")
+        .yanked(true)
+        .availability(Package::UNAVAILABLE)
+        .publish();
+    Package::new("bar", "0.0.1").dep("baz", "*").publish();
+    Package::new("bar", "0.0.2")
+        .dep("baz", "*")
+        .yanked(true)
+        .availability(Package::UNAVAILABLE)
+        .publish();
+
+    p.cargo("check")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[LOCKING] 2 packages to highest compatible versions
+[DOWNLOADING] crates ...
+[DOWNLOADED] ba[..] v0.0.1 (registry `dummy-registry`)
+[DOWNLOADED] ba[..] v0.0.1 (registry `dummy-registry`)
+[CHECKING] baz v0.0.1
+[CHECKING] bar v0.0.1
+[CHECKING] foo v0.0.1 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn relying_on_unavailable_is_bad_http() {
+    let _server = setup_http();
+    relying_on_unavailable_is_bad();
+}
+
+#[cargo_test]
+fn relying_on_unavailable_is_bad_git() {
+    relying_on_unavailable_is_bad();
+}
+
+fn relying_on_unavailable_is_bad() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2015"
+                authors = []
+
+                [dependencies]
+                bar = "*"
+
+                [lints.cargo]
+                default = "allow"
+            "#,
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+
+    Package::new("baz", "0.0.1").publish();
+    Package::new("baz", "0.0.2")
+        .availability(Package::UNAVAILABLE)
+        .publish();
+    Package::new("bar", "0.0.1").dep("baz", "=0.0.2").publish();
+
+    p.cargo("generate-lockfile")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[ERROR] failed to select a version for the requirement `baz = "=0.0.2"`
+  version 0.0.2 is unavailable
+location searched: `dummy-registry` index (which is replacing registry `crates-io`)
+required by package `bar v0.0.1`
+    ... which satisfies dependency `bar = "*"` of package `foo v0.0.1 ([ROOT]/foo)`
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn using_unavailable_without_z_flag_is_ok_http() {
+    let _server = setup_http();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2015"
+                authors = []
+
+                [dependencies]
+                bar = "*"
+
+                [lints.cargo]
+                default = "allow"
+            "#,
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    Package::new("bar", "0.0.1")
+        .availability(Package::UNAVAILABLE)
+        .publish();
+
+    p.cargo("generate-lockfile")
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[LOCKING] 1 package to highest compatible version
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn using_unavailable_without_z_flag_is_ok_git() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2015"
+                authors = []
+
+                [dependencies]
+                bar = "*"
+
+                [lints.cargo]
+                default = "allow"
+            "#,
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    Package::new("bar", "0.0.1")
+        .availability(Package::UNAVAILABLE)
+        .publish();
+
+    p.cargo("generate-lockfile")
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[LOCKING] 1 package to highest compatible version
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn unavailable_in_lockfiles_are_bad_http() {
+    let _server = setup_http();
+    unavailable_in_lockfiles_are_bad();
+}
+
+#[cargo_test]
+fn unavailable_in_lockfiles_are_bad_git() {
+    unavailable_in_lockfiles_are_bad();
+}
+
+fn unavailable_in_lockfiles_are_bad() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2015"
+                authors = []
+
+                [dependencies]
+                bar = "*"
+
+                [lints.cargo]
+                default = "allow"
+            "#,
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+
+    Package::new("bar", "0.0.1").publish();
+    p.cargo("check")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .run();
+
+    registry_path().join("3/b/bar").rm_rf();
+    Package::new("bar", "0.0.1")
+        .availability(Package::UNAVAILABLE)
+        .publish();
+    // Force the next check to see the change to the locked version.
+    paths::cargo_home().join("registry/index").rm_rf();
+
+    p.cargo("check")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[ERROR] failed to select a version for the requirement `bar = "*"` (locked to 0.0.1)
+  version 0.0.1 is unavailable
+location searched: `dummy-registry` index (which is replacing registry `crates-io`)
+required by package `foo v0.0.1 ([ROOT]/foo)`
+
+"#]])
+        .run();
+
+    p.cargo("update")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[ERROR] failed to select a version for the requirement `bar = "*"`
+  version 0.0.1 is unavailable
+location searched: `dummy-registry` index (which is replacing registry `crates-io`)
+required by package `foo v0.0.1 ([ROOT]/foo)`
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn unavailable_take_precedence_over_yanked_and_is_bad_in_lockfiles_http() {
+    let _server = setup_http();
+    unavailable_take_precedence_over_yanked_and_is_bad_in_lockfiles();
+}
+
+#[cargo_test]
+fn unavailable_take_precedence_over_yanked_and_is_bad_in_lockfiles_git() {
+    unavailable_take_precedence_over_yanked_and_is_bad_in_lockfiles();
+}
+
+fn unavailable_take_precedence_over_yanked_and_is_bad_in_lockfiles() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2015"
+                authors = []
+
+                [dependencies]
+                bar = "*"
+
+                [lints.cargo]
+                default = "allow"
+            "#,
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+
+    Package::new("bar", "0.0.1").publish();
+    p.cargo("check")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .run();
+
+    registry_path().join("3/b/bar").rm_rf();
+    Package::new("bar", "0.0.1")
+        .yanked(true)
+        .availability(Package::UNAVAILABLE)
+        .publish();
+    // Force the next check to see the change to the locked version.
+    paths::cargo_home().join("registry/index").rm_rf();
+
+    p.cargo("check")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[ERROR] failed to select a version for the requirement `bar = "*"` (locked to 0.0.1)
+  version 0.0.1 is unavailable
+location searched: `dummy-registry` index (which is replacing registry `crates-io`)
+required by package `foo v0.0.1 ([ROOT]/foo)`
+
+"#]])
+        .run();
+
+    p.cargo("update")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[ERROR] failed to select a version for the requirement `bar = "*"`
+  version 0.0.1 is unavailable
+location searched: `dummy-registry` index (which is replacing registry `crates-io`)
+required by package `foo v0.0.1 ([ROOT]/foo)`
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn unavailable_in_lockfiles_are_ok_for_other_update_http() {
+    let _server = setup_http();
+    unavailable_in_lockfiles_are_ok_for_other_update();
+}
+
+#[cargo_test]
+fn unavailable_in_lockfiles_are_ok_for_other_update_git() {
+    unavailable_in_lockfiles_are_ok_for_other_update();
+}
+
+fn unavailable_in_lockfiles_are_ok_for_other_update() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2015"
+                authors = []
+
+                [dependencies]
+                bar = "*"
+                baz = "*"
+
+                [lints.cargo]
+                default = "allow"
+            "#,
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+
+    Package::new("baz", "0.0.1").publish();
+    Package::new("bar", "0.0.1").publish();
+    p.cargo("check")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .run();
+
+    registry_path().join("3/b/bar").rm_rf();
+    Package::new("bar", "0.0.1")
+        .availability(Package::UNAVAILABLE)
+        .publish();
+
+    p.cargo("check")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_stderr_data(str![[r#"
+[FINISHED] `dev` profile [unoptimized + [..] debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+        .run();
+
+    Package::new("baz", "0.0.2").publish();
+    p.cargo("update")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[ERROR] failed to select a version for the requirement `bar = "*"`
+  version 0.0.1 is unavailable
+location searched: `dummy-registry` index (which is replacing registry `crates-io`)
+required by package `foo v0.0.1 ([ROOT]/foo)`
+
+"#]])
+        .run();
+
+    p.cargo("update baz")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[ERROR] failed to select a version for the requirement `bar = "*"` (locked to 0.0.1)
+  version 0.0.1 is unavailable
+location searched: `dummy-registry` index (which is replacing registry `crates-io`)
+required by package `foo v0.0.1 ([ROOT]/foo)`
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn unavailable_in_lockfiles_is_not_ok_despite_new_dep_http() {
+    let _server = setup_http();
+    unavailable_in_lockfiles_is_not_ok_despite_new_dep();
+}
+
+#[cargo_test]
+fn unavailable_in_lockfiles_is_not_ok_despite_new_dep_git() {
+    unavailable_in_lockfiles_is_not_ok_despite_new_dep();
+}
+
+fn unavailable_in_lockfiles_is_not_ok_despite_new_dep() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2015"
+                authors = []
+
+                [dependencies]
+                bar = "*"
+                # baz = "*"
+
+                [lints.cargo]
+                default = "allow"
+            "#,
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+
+    Package::new("bar", "0.0.1").publish();
+    p.cargo("check")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .run();
+
+    registry_path().join("3/b/bar").rm_rf();
+    Package::new("bar", "0.0.1")
+        .availability(Package::UNAVAILABLE)
+        .publish();
+
+    Package::new("baz", "0.0.1").publish();
+    p.uncomment_root_manifest();
+
+    p.cargo("check")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[ERROR] failed to select a version for the requirement `bar = "*"`
+  version 0.0.1 is unavailable
+location searched: `dummy-registry` index (which is replacing registry `crates-io`)
+required by package `foo v0.0.1 ([ROOT]/foo)`
+
+"#]])
+        .run();
 }
 
 #[cargo_test]
@@ -3736,23 +4453,23 @@ fn sparse_blocking_count() {
         .env("CARGO_LOG", "cargo::resolver::restarting=debug,network::fetch=debug")
         .with_stderr_data(str![[r#"
 [UPDATING] `dummy-registry` index
-   [..] DEBUG network::fetch: url="[..]/index/config.json"
-   [..] DEBUG network::fetch: url="[..]/index/3/b/bar"
+[ELAPSED]s DEBUG network::fetch: url="[..]/index/config.json"
+[ELAPSED]s DEBUG network::fetch: url="[..]/index/3/b/bar"
 [WARNING] spurious network error (3 tries remaining): failed to get successful HTTP response from `[..]/index/3/b/bar` ([..]), got 500
 body:
 internal server error
-   [..] DEBUG network::fetch: url="[..]/index/3/b/bar"
-   [..] DEBUG cargo::resolver::restarting: pending=[..]
-   [..] DEBUG network::fetch: url="[..]/index/[..]"
-   [..] DEBUG network::fetch: url="[..]/index/[..]"
-   [..] DEBUG cargo::resolver::restarting: pending=[..]
-   [..] DEBUG cargo::resolver::restarting: pending=0
+[ELAPSED]s DEBUG network::fetch: url="[..]/index/3/b/bar"
+[ELAPSED]s DEBUG cargo::resolver::restarting: pending=[..]
+[ELAPSED]s DEBUG network::fetch: url="[..]/index/[..]"
+[ELAPSED]s DEBUG network::fetch: url="[..]/index/[..]"
+[ELAPSED]s DEBUG cargo::resolver::restarting: pending=[..]
+[ELAPSED]s DEBUG cargo::resolver::restarting: pending=0
 [LOCKING] 3 packages to highest compatible versions
 ...
 [DOWNLOADING] crates ...
-   [..] DEBUG network::fetch: url="[..]/dl/bar/0.0.1/download"
-   [..] DEBUG network::fetch: url="[..]/dl/dep1/0.0.1/download"
-   [..] DEBUG network::fetch: url="[..]/dl/dep2/0.0.1/download"
+[ELAPSED]s DEBUG network::fetch: url="[..]/dl/bar/0.0.1/download"
+[ELAPSED]s DEBUG network::fetch: url="[..]/dl/dep1/0.0.1/download"
+[ELAPSED]s DEBUG network::fetch: url="[..]/dl/dep2/0.0.1/download"
 [DOWNLOADED] bar v0.0.1 (registry `dummy-registry`)
 [DOWNLOADED] dep1 v0.0.1 (registry `dummy-registry`)
 [DOWNLOADED] dep2 v0.0.1 (registry `dummy-registry`)

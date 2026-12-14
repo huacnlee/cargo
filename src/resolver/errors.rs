@@ -2,6 +2,11 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use anyhow::Error;
+
+use super::VersionPreferences;
+use super::context::ResolverContext;
+use super::types::{ConflictMap, ConflictReason};
 use crate::sources::IndexSummary;
 use crate::sources::path::RecursivePathSource;
 use crate::sources::source::QueryKind;
@@ -9,11 +14,6 @@ use crate::util::edit_distance::{closest, edit_distance};
 use crate::util::errors::CargoResult;
 use crate::util::{GlobalContext, OptVersionReq, VersionExt};
 use crate::workspace::{Dependency, PackageId, Registry, Summary};
-use anyhow::Error;
-
-use super::VersionPreferences;
-use super::context::ResolverContext;
-use super::types::{ConflictMap, ConflictReason};
 
 /// Error during resolution providing a path of `PackageId`s.
 pub struct ResolveError {
@@ -275,6 +275,9 @@ pub(super) fn activation_error(
                         let _ =
                             writeln!(&mut msg, "  version {} is unavailable", summary.version());
                     }
+                }
+                IndexSummary::Unavailable(summary) => {
+                    let _ = writeln!(&mut msg, "  version {} is unavailable", summary.version());
                 }
                 IndexSummary::Yanked(summary) => {
                     let _ = writeln!(&mut msg, "  version {} is yanked", summary.version());
@@ -572,6 +575,7 @@ fn alt_names(
         .into_iter()
         .map(|s| match s {
             IndexSummary::Candidate(sum)
+            | IndexSummary::Unavailable(sum)
             | IndexSummary::Yanked(sum)
             | IndexSummary::Offline(sum)
             | IndexSummary::Unsupported(sum, _)

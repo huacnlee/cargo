@@ -1,5 +1,25 @@
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::path::Path;
+use std::path::PathBuf;
+
+use anyhow::bail;
+use cargo_util::collections::{HashMap, HashSet};
+use cargo_util::collections::{IndexMap, IndexSet};
+use cargo_util::paths;
+use cargo_util_schemas::manifest::ProfileName;
+use cargo_util_schemas::manifest::RegistryName;
+use cargo_util_terminal::report::Level;
+use clap::builder::PossibleValuesParser;
+use clap::builder::UnknownArgumentValueParser;
+use clap_complete::ArgValueCandidates;
+use itertools::Itertools;
+use semver::Version;
+
+use super::IntoUrl;
 use crate::CargoResult;
 use crate::compiler::{BuildConfig, CompileKind, MessageFormat, RustcTargetData};
+use crate::context::JobsConfig;
 use crate::context::VersionControl;
 use crate::ops::registry::RegistryOrIndex;
 use crate::ops::{self, CompileFilter, CompileOptions, NewOptions, Packages};
@@ -14,31 +34,12 @@ use crate::util::{
 use crate::workspace::Dependency;
 use crate::workspace::parser::is_embedded;
 use crate::workspace::{Edition, Package, TargetKind, Workspace, profiles::Profiles};
-use anyhow::bail;
-use cargo_util::collections::{HashMap, HashSet};
-use cargo_util::collections::{IndexMap, IndexSet};
-use cargo_util::paths;
-use cargo_util_schemas::manifest::ProfileName;
-use cargo_util_schemas::manifest::RegistryName;
-use cargo_util_terminal::report::Level;
-use clap::builder::PossibleValuesParser;
-use clap::builder::UnknownArgumentValueParser;
-use clap_complete::ArgValueCandidates;
-use itertools::Itertools;
-use semver::Version;
-use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
-use std::path::Path;
-use std::path::PathBuf;
+
+pub use clap::Command;
+pub use clap::{Arg, ArgAction, ArgMatches, value_parser};
 
 pub use crate::compiler::UserIntent;
 pub use crate::{CliError, CliResult, GlobalContext};
-pub use clap::{Arg, ArgAction, ArgMatches, value_parser};
-
-pub use clap::Command;
-
-use super::IntoUrl;
-use crate::context::JobsConfig;
 
 pub mod heading {
     pub const PACKAGE_SELECTION: &str = "Package Selection";
@@ -46,6 +47,10 @@ pub mod heading {
     pub const FEATURE_SELECTION: &str = "Feature Selection";
     pub const COMPILATION_OPTIONS: &str = "Compilation Options";
     pub const MANIFEST_OPTIONS: &str = "Manifest Options";
+}
+
+pub mod group {
+    pub const PROFILE: &str = "PROFILE";
 }
 
 pub trait CommandExt: Sized {
@@ -285,20 +290,16 @@ pub trait CommandExt: Sized {
         self._arg(
             flag("release", release)
                 .short('r')
-                .conflicts_with("profile")
+                .group(group::PROFILE)
                 .help_heading(heading::COMPILATION_OPTIONS),
         )
     }
 
-    fn arg_debug(self, command: &'static str) -> Self {
-        let msg =
-            format!("to enable the debug profile for `cargo {command}`, pass `--profile debug`");
-        let value_parser = UnknownArgumentValueParser::suggest(msg);
+    fn arg_debug(self, debug: &'static str) -> Self {
         self._arg(
-            flag("debug", "")
-                .conflicts_with("profile")
-                .value_parser(value_parser)
-                .hide(true),
+            flag("debug", debug)
+                .group(group::PROFILE)
+                .help_heading(heading::COMPILATION_OPTIONS),
         )
     }
 
@@ -306,6 +307,7 @@ pub trait CommandExt: Sized {
         self._arg(
             opt("profile", profile)
                 .value_name("PROFILE-NAME")
+                .group(group::PROFILE)
                 .help_heading(heading::COMPILATION_OPTIONS)
                 .add(clap_complete::ArgValueCandidates::new(|| {
                     let candidates = get_profile_candidates();

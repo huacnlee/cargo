@@ -421,10 +421,11 @@ fn rustc(
     let timestamp_file = build_runner.files().timestamp_file(unit);
     let script_metadatas = build_runner.find_build_script_metadatas(unit);
     let is_local = unit.is_local();
-    let shared_record = build_runner
-        .shared_units
-        .as_ref()
-        .and_then(|s| s.record(unit, &build_runner.files().build_unit_dir(unit)));
+    let shared_record = build_runner.shared_units.as_ref().and_then(|s| {
+        let files = build_runner.files();
+        let id = files.metadata(unit).unit_id();
+        s.record(unit, id, &files.build_unit_dir(unit))
+    });
     let out_dir_link = build_runner.files().out_dir_link(unit);
     let sbom_files = build_runner.sbom_output_files(unit)?;
     let sbom = if !sbom_files.is_empty() {

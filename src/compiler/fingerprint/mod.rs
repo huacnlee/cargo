@@ -815,7 +815,7 @@ impl<'de> Deserialize<'de> for DepFingerprint {
 /// The paths here don't change much between compilations but they're used as
 /// inputs when we probe the filesystem looking at information.
 #[derive(Debug, Serialize, Deserialize, Hash)]
-enum LocalFingerprint {
+pub(super) enum LocalFingerprint {
     /// This is a precalculated fingerprint which has an opaque string we just
     /// hash as usual. This variant is primarily used for rustdoc where we
     /// don't have a dep-info file to compare against.
@@ -912,7 +912,7 @@ impl LocalFingerprint {
     // TODO: `std::env::var` is allowed at this moment. Should figure out
     // if it makes sense if permitting to read env from the env snapshot.
     #[allow(clippy::disallowed_methods)]
-    fn from_env<K: AsRef<str>>(
+    pub(super) fn from_env<K: AsRef<str>>(
         key: K,
         env_config: &Arc<HashMap<String, OsString>>,
     ) -> LocalFingerprint {
@@ -1020,11 +1020,17 @@ impl LocalFingerprint {
 
             // We need to verify that no paths listed in `paths` are newer than
             // the `output` path itself, or the last time the build script ran.
+            // Those known to have the content the script ran with need no
+            // mtime check (see `shared_units`).
             LocalFingerprint::RerunIfChanged { output, paths } => Ok(find_stale_file(
                 mtime_cache,
                 checksum_cache,
                 &build_root.join(output),
-                paths.iter().map(|p| (pkg_root.join(p), None)),
+                paths
+                    .iter()
+                    .map(|p| pkg_root.join(p))
+                    .filter(|p| !shared_files.is_some_and(|s| s.contains(p)))
+                    .map(|p| (p, None)),
                 FingerprintMethod::Mtime,
             )),
 
@@ -1545,10 +1551,11 @@ fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
     let ws_root = build_runner.bcx.ws.root();
     let cargo_exe = build_runner.bcx.gctx.cargo_exe()?;
     let timestamp_file = build_runner.files().timestamp_file(unit);
-    let reuse = build_runner
-        .shared_units
-        .as_ref()
-        .and_then(|s| s.reuse(unit, &build_runner.files().build_unit_dir(unit)));
+    let reuse = build_runner.shared_units.as_ref().and_then(|s| {
+        let files = build_runner.files();
+        let id = files.metadata(unit).unit_id();
+        s.reuse(unit, id, &files.build_unit_dir(unit))
+    });
     match reuse {
         Some(Reuse::Rebuild(marker)) => {
             fingerprint.fs_status = FsStatus::StaleItem(StaleItem::MissingFile { path: marker });

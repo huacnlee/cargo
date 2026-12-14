@@ -87,7 +87,7 @@ use tracing::debug;
 
 use crate::compiler::BuildRunner;
 use crate::compiler::locking::GC_LOCK_FILE;
-use crate::compiler::shared_units::{self, OUT_LINKS_DIR};
+use crate::compiler::shared_units::{self, OUT_LINKS_DIR, VARIANTS_DIR};
 use crate::util::flock;
 use crate::util::time_span::maybe_parse_time_span;
 use crate::util::{CargoResult, HumanBytes};
@@ -303,6 +303,7 @@ fn run_inner(build_runner: &BuildRunner<'_, '_>, build_start: SystemTime) -> Car
             &mut removed,
         )?;
         if dir == root {
+            collect_variants(&root, settings.shared_max_unused)?;
             let target_dir = ws.target_dir().into_path_unlocked();
             collect_orphan_outputs(&target_dir, settings.max_unused, &mut removed)?;
             if !root.starts_with(&target_dir) {
@@ -347,6 +348,23 @@ fn run_inner(build_runner: &BuildRunner<'_, '_>, build_start: SystemTime) -> Car
                 HumanBytes(removed.bytes)
             ),
         )?;
+    }
+    Ok(())
+}
+
+/// Removes the records of unit variants (see `shared_units`) no build has read
+/// for `max_unused`. Each is a few hundred bytes, and losing one while its
+/// units are in use rebuilds them, so they are kept longer than units.
+fn collect_variants(root: &Path, max_unused: Duration) -> CargoResult<()> {
+    let Ok(entries) = fs::read_dir(root.join(VARIANTS_DIR)) else {
+        return Ok(());
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if age(mtime(&path)) > max_unused {
+            // Another Cargo may have removed it.
+            let _ = fs::remove_file(&path);
+        }
     }
     Ok(())
 }

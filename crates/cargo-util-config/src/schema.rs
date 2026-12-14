@@ -637,6 +637,8 @@ pub struct CargoBuildConfig {
     /// Unstable feature `-Zchecksum-freshness`.
     pub fingerprint: Option<FingerprintMethod>,
     pub build_std: Option<BuildStdConfig>,
+    /// Environment variables whose values distinguish cached build units.
+    pub cache_key_env: Option<StringList>,
     /// Automatic garbage collection of stale build units in the build-dir.
     pub gc: Option<BuildDirGcConfig>,
 }

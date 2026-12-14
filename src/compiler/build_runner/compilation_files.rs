@@ -915,6 +915,12 @@ fn compute_metadata(
         channel.hash(&mut shared_hasher);
     }
 
+    // A wrapper can change code generation without changing rustc's arguments.
+    // Separate incremental sessions as well as the unit directories.
+    if let Some(hash) = build_runner.cache_key_env {
+        ("build.cache-key-env", hash).hash(&mut shared_hasher);
+    }
+
     // std units need to be kept separate from user dependencies. std crates
     // are differentiated in the Unit with `is_std` (for things like
     // `-Zforce-unstable-if-unmarked`), so they are always built separately.

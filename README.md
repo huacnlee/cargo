@@ -235,6 +235,23 @@ enabled = true
 `CARGO_DEV_CRANELIFT=0` keeps LLVM on nightly; `CARGO_RUSTC_THREADS=1` makes
 the front end single-threaded.
 
+### Compiler wrappers
+
+If a wrapper changes the generated code based on an environment variable,
+list that variable in `.cargo/config.toml` so Cargo can choose the right
+artifacts before the wrapper runs.
+
+```toml
+[build]
+cache-key-env = ["WRAPPER_MODE"]
+```
+
+Each distinct set of names and values gets its own build units, including
+shared dependencies and incremental caches. Switching back reuses the
+previous units until GC removes them. Missing variables are ignored. An
+empty value counts as set. Cargo applies `[env]` overrides before hashing.
+The default list is empty.
+
 ---
 
 # Cargo

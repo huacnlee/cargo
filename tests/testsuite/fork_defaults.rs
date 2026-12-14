@@ -438,6 +438,56 @@ fn gc_preserves_queued_units_in_another_worktree() {
 }
 
 #[cargo_test]
+fn cache_key_env_separates_shared_and_workspace_units() {
+    Package::new("dep", "1.0.0").publish();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            &format!(
+                "{}\n[dependencies]\ndep = '1'",
+                basic_manifest("foo", "0.1.0")
+            ),
+        )
+        .file("src/main.rs", "extern crate dep; fn main() {}")
+        .build();
+
+    // A compiler wrapper can change the generated code without rustc recording
+    // its environment in dep-info.
+    fork_cargo(&p, "build").run();
+    p.change_file(
+        ".cargo/config.toml",
+        "[build]\ncache-key-env = ['WRAPPER_MODE']",
+    );
+    for mode in ["a", "b"] {
+        fork_cargo(&p, "build")
+            .env("WRAPPER_MODE", mode)
+            .with_stderr_data(str![[r#"
+[COMPILING] dep v1.0.0
+[COMPILING] foo v0.1.0 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+            .run();
+    }
+
+    // An absent variable reuses the original units. Switching back to a
+    // previous value also reuses its units, even if unrelated variables change.
+    for mode in [None, Some("a")] {
+        let mut build = fork_cargo(&p, "build");
+        if let Some(mode) = mode {
+            build.env("WRAPPER_MODE", mode);
+        }
+        build
+            .env("OTHER_MODE", "changed")
+            .with_stderr_data(str![[r#"
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+            .run();
+    }
+}
+
+#[cargo_test]
 fn worktrees_share_workspace_units() {
     let (p, wt) = repo_with_worktree("fn main() { println!(\"{}\", bar::bar()); }");
     fork_cargo(&p, "build")

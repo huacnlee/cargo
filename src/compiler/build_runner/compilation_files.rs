@@ -14,8 +14,8 @@ use tracing::{debug, warn};
 
 use super::{BuildContext, BuildRunner, CompileKind, FileFlavor, Layout};
 use crate::compiler::layout::BuildDirLayout;
-use crate::compiler::shared_units::OUT_LINKS_DIR;
 use crate::compiler::shared_storage::SharedStorage;
+use crate::compiler::shared_units::OUT_LINKS_DIR;
 use crate::compiler::trim_paths;
 use crate::compiler::{CompileMode, CompileTarget, FileType, Unit};
 use crate::util::{self, CargoResult, OnceExt, StableHasher};

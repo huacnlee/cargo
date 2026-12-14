@@ -47,8 +47,8 @@ mod lto;
 mod output_depinfo;
 mod output_sbom;
 pub mod rustdoc;
-mod shared_units;
 pub(crate) mod shared_storage;
+mod shared_units;
 pub mod standard_lib;
 pub mod timings;
 pub(crate) mod trim_paths;
@@ -344,7 +344,13 @@ fn compile<'gctx>(
 
         // If -Zfine-grain-locking is enabled, we wrap the job with an upgrade to exclusive
         // lock before starting, then downgrade to a shared lock after the job is finished.
-        if build_runner.bcx.gctx.cli_unstable().fine_grain_locking && job.freshness().is_dirty() {
+        // Build script runs keep the fork's behavior and are not wrapped:
+        // wrapping them deadlocks parallel builds sharing a build dir.
+        if build_runner.bcx.gctx.cli_unstable().fine_grain_locking
+            && job.freshness().is_dirty()
+            && !unit.mode.is_run_custom_build()
+            && !unit.mode.is_doc_test()
+        {
             if let Some(lock) = lock {
                 // Here we unlock the current shared lock to avoid deadlocking with other cargo
                 // processes. Then we configure our compile job to take an exclusive lock

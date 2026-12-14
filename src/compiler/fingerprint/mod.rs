@@ -405,7 +405,6 @@ use serde::ser;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
 
-use crate::compiler::shared_units::Reuse;
 use super::BuildContext;
 use super::BuildRunner;
 use super::FileFlavor;
@@ -414,6 +413,7 @@ use super::Unit;
 use super::UnitIndex;
 use super::Work;
 use super::custom_build::BuildDeps;
+use crate::compiler::shared_units::Reuse;
 use crate::compiler::unit_graph::UnitDep;
 use crate::context::FingerprintMethod;
 use crate::util;

@@ -7,6 +7,19 @@
 //! * [`RustcTargetData::info`] to get a [`TargetInfo`] for an in-depth query.
 //! * [`TargetInfo::rustc_outputs`] to get a list of supported file types.
 
+use std::cell::RefCell;
+use std::collections::hash_map::Entry;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::str::{self, FromStr};
+
+use anyhow::Context as _;
+use cargo_platform::{Cfg, CfgExpr};
+use cargo_util::ProcessBuilder;
+use cargo_util::collections::HashMap;
+use cargo_util_schemas::core::CrateType;
+use serde::Deserialize;
+
 use crate::compiler::CompileKind;
 use crate::compiler::CompileMode;
 use crate::compiler::CompileTarget;
@@ -17,19 +30,6 @@ use crate::util::interning::InternedString;
 use crate::util::{CargoResult, Rustc};
 use crate::workspace::features;
 use crate::workspace::{Dependency, Package, Target, TargetKind, Workspace};
-
-use anyhow::Context as _;
-use cargo_platform::{Cfg, CfgExpr};
-use cargo_util::ProcessBuilder;
-use cargo_util_schemas::core::CrateType;
-use serde::Deserialize;
-
-use cargo_util::collections::HashMap;
-use std::cell::RefCell;
-use std::collections::hash_map::Entry;
-use std::path::PathBuf;
-use std::rc::Rc;
-use std::str::{self, FromStr};
 
 /// Information about the platform target gleaned from querying rustc.
 ///
@@ -356,24 +356,24 @@ impl TargetInfo {
                 None => !features::uses_nightly_defaults(&rustc.version),
             };
 
+            let rustdocflags = extra_args(
+                gctx,
+                requested_kinds,
+                &rustc.host,
+                Some(&cfg),
+                kind,
+                Flags::Rustdoc,
+            )?;
             return Ok(TargetInfo {
                 crate_type_process,
                 crate_types: RefCell::new(map),
-                sysroot,
-                sysroot_target_libdir,
-                rustflags: rustflags.into(),
-                rustdocflags: extra_args(
-                    gctx,
-                    requested_kinds,
-                    &rustc.host,
-                    Some(&cfg),
-                    kind,
-                    Flags::Rustdoc,
-                )?
-                .into(),
                 cfg,
                 supports_std,
                 support_split_debuginfo,
+                sysroot,
+                sysroot_target_libdir,
+                rustflags: rustflags.into(),
+                rustdocflags: rustdocflags.into(),
                 should_embed_metadata,
             });
         }
@@ -424,10 +424,10 @@ impl TargetInfo {
             return Ok(None);
         };
         let mut ret = vec![FileType {
-            suffix: suffix.clone(),
-            prefix: prefix.clone(),
             flavor,
             crate_type: Some(crate_type.clone()),
+            suffix: suffix.clone(),
+            prefix: prefix.clone(),
             should_replace_hyphens: crate_type != CrateType::Bin,
         }];
 
@@ -439,18 +439,18 @@ impl TargetInfo {
                 // See https://docs.microsoft.com/en-us/cpp/build/reference/working-with-import-libraries-and-export-files
                 // for more information about DLL import/export files.
                 ret.push(FileType {
-                    suffix: ".dll.lib".to_string(),
-                    prefix: prefix.clone(),
                     flavor: FileFlavor::Auxiliary,
                     crate_type: Some(crate_type.clone()),
+                    suffix: ".dll.lib".to_string(),
+                    prefix: prefix.clone(),
                     should_replace_hyphens: true,
                 });
                 // NOTE: lld does not produce these
                 ret.push(FileType {
-                    suffix: ".dll.exp".to_string(),
-                    prefix: prefix.clone(),
                     flavor: FileFlavor::Auxiliary,
                     crate_type: Some(crate_type.clone()),
+                    suffix: ".dll.exp".to_string(),
+                    prefix: prefix.clone(),
                     should_replace_hyphens: true,
                 });
             } else if suffix == ".dll"
@@ -462,10 +462,10 @@ impl TargetInfo {
                 // information about GNU import libraries.
                 // LD can link DLL directly, but LLD requires the import library.
                 ret.push(FileType {
-                    suffix: ".dll.a".to_string(),
-                    prefix: "lib".to_string(),
                     flavor: FileFlavor::Auxiliary,
                     crate_type: Some(crate_type.clone()),
+                    suffix: ".dll.a".to_string(),
+                    prefix: "lib".to_string(),
                     should_replace_hyphens: true,
                 })
             }
@@ -475,10 +475,10 @@ impl TargetInfo {
             // emscripten binaries generate a .js file, which loads a .wasm
             // file.
             ret.push(FileType {
-                suffix: ".wasm".to_string(),
-                prefix: prefix.clone(),
                 flavor: FileFlavor::Auxiliary,
                 crate_type: Some(crate_type.clone()),
+                suffix: ".wasm".to_string(),
+                prefix: prefix.clone(),
                 // Name `foo-bar` will generate a `foo_bar.js` and
                 // `foo_bar.wasm`. Cargo will translate the underscore and
                 // copy `foo_bar.js` to `foo-bar.js`. However, the wasm
@@ -489,10 +489,10 @@ impl TargetInfo {
             // And a map file for debugging. This is only emitted with debug=2
             // (-g4 for emcc).
             ret.push(FileType {
-                suffix: ".wasm.map".to_string(),
-                prefix: prefix.clone(),
                 flavor: FileFlavor::DebugInfo,
                 crate_type: Some(crate_type.clone()),
+                suffix: ".wasm.map".to_string(),
+                prefix: prefix.clone(),
                 should_replace_hyphens: true,
             });
         }
@@ -510,10 +510,10 @@ impl TargetInfo {
                     ".dylib.dSYM".to_string()
                 };
                 ret.push(FileType {
-                    suffix,
-                    prefix: prefix.clone(),
                     flavor: FileFlavor::DebugInfo,
                     crate_type: Some(crate_type),
+                    suffix,
+                    prefix: prefix.clone(),
                     // macOS tools like lldb use all sorts of magic to locate
                     // dSYM files. See https://lldb.llvm.org/use/symbols.html
                     // for some details. It seems like a `.dSYM` located next
@@ -524,10 +524,10 @@ impl TargetInfo {
                 })
             } else if target_tuple.ends_with("-msvc") || target_tuple.ends_with("-uefi") {
                 ret.push(FileType {
-                    suffix: ".pdb".to_string(),
-                    prefix: prefix.clone(),
                     flavor: FileFlavor::DebugInfo,
                     crate_type: Some(crate_type),
+                    suffix: ".pdb".to_string(),
+                    prefix: prefix.clone(),
                     // The absolute path to the pdb file is embedded in the
                     // executable. If the exe/pdb pair is moved to another
                     // machine, then debuggers will look in the same directory
@@ -544,13 +544,13 @@ impl TargetInfo {
                 // binaries that already have an extension such as shared libs)
                 // to find the dwp.
                 ret.push(FileType {
+                    flavor: FileFlavor::DebugInfo,
+                    crate_type: Some(crate_type.clone()),
                     // It is important to preserve the existing suffix for
                     // e.g. shared libraries, where the dwp for libfoo.so is
                     // expected to be at libfoo.so.dwp.
                     suffix: format!("{suffix}.dwp"),
                     prefix: prefix.clone(),
-                    flavor: FileFlavor::DebugInfo,
-                    crate_type: Some(crate_type.clone()),
                     // Likewise, the dwp needs to match the primary artifact's
                     // hyphenation exactly.
                     should_replace_hyphens: crate_type != CrateType::Bin,

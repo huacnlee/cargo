@@ -65,7 +65,6 @@
 //! read the environment variable due to ambiguity. (See `ConfigMapAccess` for
 //! more details.)
 
-use cargo_util::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -75,7 +74,21 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
+use anyhow::{Context as _, anyhow, bail, format_err};
+use cargo_credential::Secret;
+use cargo_util::collections::{HashMap, HashSet};
+use cargo_util::paths;
+use cargo_util_schemas::manifest::RegistryName;
+use cargo_util_terminal::{Shell, Verbosity};
+use itertools::Itertools;
+use jiff::Timestamp;
+use url::Url;
+
 use self::ConfigValue as CV;
+use crate::compiler::shared_storage;
+use crate::config::ConfigLoader;
+use crate::config::ConfigReader;
+use crate::config::Env;
 use crate::ops::RegistryCredentialConfig;
 use crate::sources::CRATES_IO_INDEX;
 use crate::sources::CRATES_IO_REGISTRY;
@@ -83,26 +96,13 @@ use crate::util::OnceExt as _;
 use crate::util::VersionReqMatchMode;
 use crate::util::cache_lock::{CacheLock, CacheLockMode, CacheLocker};
 use crate::util::errors::CargoResult;
-use crate::util::network::http::{HandleConfiguration, configure_http_handle, http_handle};
+use crate::util::network::http::HandleConfiguration;
 use crate::util::network::http_async;
 use crate::util::{CanonicalUrl, closest_msg, internal};
 use crate::util::{Filesystem, IntoUrl, IntoUrlWithBase, Rustc};
 use crate::workspace::global_cache_tracker::{DeferredGlobalLastUse, GlobalCacheTracker};
 use crate::workspace::{CliUnstable, SourceId, Workspace, WorkspaceRootConfig, features};
 
-use anyhow::{Context as _, anyhow, bail, format_err};
-use cargo_credential::Secret;
-use cargo_util::paths;
-use cargo_util_schemas::manifest::RegistryName;
-use cargo_util_terminal::{Shell, Verbosity};
-use curl::easy::Easy;
-use itertools::Itertools;
-use jiff::Timestamp;
-use url::Url;
-
-use crate::config::ConfigLoader;
-use crate::config::ConfigReader;
-use crate::config::Env;
 pub use crate::config::{
     ConfigError, ConfigKey, ConfigStore, ConfigValue, Definition, OptValue, Scope, Value,
 };
@@ -182,8 +182,6 @@ pub struct GlobalContext {
     unstable_flags: CliUnstable,
     /// Cli flags of the form "-Z something"
     unstable_flags_cli: Option<Vec<String>>,
-    /// A handle on curl easy mode for http calls
-    easy: OnceLock<Mutex<Easy>>,
     /// Cache of the `SourceId` for crates.io
     crates_io_source_id: OnceLock<SourceId>,
     /// If false, don't cache `rustc --version --verbose` invocations
@@ -312,11 +310,11 @@ impl GlobalContext {
         GlobalContext {
             cargo_home: Filesystem::new(cargo_home),
             shell: Mutex::new(shell),
-            cwd,
-            search_stop_path: None,
             config: Default::default(),
             credentials_config: Default::default(),
             cli_config: None,
+            cwd,
+            search_stop_path: None,
             cargo_exe: Default::default(),
             rustdoc: Default::default(),
             extra_verbose: false,
@@ -326,7 +324,6 @@ impl GlobalContext {
             jobserver,
             unstable_flags: CliUnstable::default(),
             unstable_flags_cli: None,
-            easy: Default::default(),
             crates_io_source_id: Default::default(),
             cache_rustc_info,
             invocation_instant: Instant::now(),
@@ -817,6 +814,19 @@ impl GlobalContext {
             .unstable_advanced_env(self.cli_unstable().advanced_env))
     }
 
+    pub fn shared_storage_dir(&self) -> Option<PathBuf> {
+        if !self.cli_unstable().shared_object_storage {
+            return None;
+        }
+
+        return Some(
+            self.cargo_home
+                .as_path_unlocked()
+                .join("storage")
+                .join(shared_storage::VERSION),
+        );
+    }
+
     pub(crate) fn get_cv_with_env(&self, key: &ConfigKey) -> CargoResult<Option<CV>> {
         self.config_reader()?.get_cv_with_env(key)
     }
@@ -1196,19 +1206,6 @@ impl GlobalContext {
 
     pub fn jobserver_from_env(&self) -> Option<&jobserver::Client> {
         self.jobserver
-    }
-
-    pub fn http(&self) -> CargoResult<&Mutex<Easy>> {
-        let http = self
-            .easy
-            .try_borrow_with(|| http_handle(self).map(Into::into))?;
-        {
-            let mut http = http.lock().unwrap();
-            http.reset();
-            let timeout = configure_http_handle(self, &mut http)?;
-            timeout.configure(&mut http)?;
-        }
-        Ok(http)
     }
 
     pub fn http_async(&self) -> CargoResult<&http_async::Client> {

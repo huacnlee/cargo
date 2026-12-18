@@ -1,13 +1,27 @@
 //! Utilities for handling git repositories, mainly around
 //! authentication/cloning.
 
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::str;
+
+use anyhow::{Context as _, anyhow};
+use cargo_util::paths;
+use http::{Request, StatusCode};
+use tracing::debug;
+use url::Url;
+
 use crate::sources::git::cli::checkout_with_cli;
 use crate::sources::git::cli::fetch_with_cli;
 use crate::sources::git::cli::git_version;
+use crate::sources::git::cli::resolve_ref_with_cli;
 use crate::sources::git::cli::should_checkout_with_cli;
+use crate::sources::git::cli::should_resolve_ref_with_cli;
 use crate::sources::git::fetch::RemoteKind;
 use crate::sources::git::libgit2::checkout_with_libgit2;
 use crate::sources::git::libgit2::fetch_with_libgit2;
+use crate::sources::git::libgit2::resolve_ref_with_libgit2;
 use crate::sources::git::oxide::fetch_with_gitoxide;
 use crate::sources::git::source::GitSource;
 use crate::sources::source::Source as _;
@@ -16,19 +30,6 @@ use crate::util::IntoUrl;
 use crate::util::errors::CargoResult;
 use crate::util::errors::GitCliError;
 use crate::workspace::{GitReference, SourceId};
-
-use anyhow::{Context as _, anyhow};
-use cargo_util::paths;
-use git2::ObjectType;
-use git2::Oid;
-use http::{Request, StatusCode};
-use tracing::debug;
-use url::Url;
-
-use std::borrow::Cow;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::str;
 
 /// A file indicates that if present, `git reset` has been done and a repo
 /// checkout is ready to go. See [`CheckoutGuard`] for why we need this.
@@ -105,7 +106,7 @@ impl GitRemote {
         manifest_reference: &GitReference,
         reference: &GitReference,
         gctx: &GlobalContext,
-    ) -> CargoResult<(GitDatabase, git2::Oid)> {
+    ) -> CargoResult<(GitDatabase, gix::ObjectId)> {
         if let Some(mut db) = db {
             fetch(
                 &mut db.repo,
@@ -117,7 +118,7 @@ impl GitRemote {
             )
             .with_context(|| format!("failed to fetch into: {}", into.display()))?;
 
-            if let Some(rev) = resolve_ref(reference, &db.repo).ok() {
+            if let Ok(rev) = resolve_ref(reference, &db.repo, gctx) {
                 return Ok((db, rev));
             }
         }
@@ -139,7 +140,7 @@ impl GitRemote {
             RemoteKind::GitDependency,
         )
         .with_context(|| format!("failed to clone into: {}", into.display()))?;
-        let rev = resolve_ref(reference, &repo)?;
+        let rev = resolve_ref(reference, &repo, gctx)?;
 
         Ok((
             GitDatabase {
@@ -177,11 +178,12 @@ impl GitDatabase {
     #[tracing::instrument(skip(self, gctx))]
     pub fn copy_to(
         &self,
-        rev: git2::Oid,
+        rev: gix::ObjectId,
         dest: &Path,
         gctx: &GlobalContext,
         quiet: bool,
     ) -> CargoResult<GitCheckout<'_>> {
+        let rev = gix_to_git2_oid(rev)?;
         // If the existing checkout exists, and it is fresh, use it.
         // A non-fresh checkout can happen if the checkout operation was
         // interrupted. In that case, the checkout gets deleted and a new
@@ -207,7 +209,8 @@ impl GitDatabase {
     ///
     /// Like [`git2::Object::short_id`]
     /// but ignores the user's `core.abbrev` git config.
-    pub fn to_short_id(&self, rev: git2::Oid) -> CargoResult<String> {
+    pub fn to_short_id(&self, rev: gix::ObjectId) -> CargoResult<String> {
+        let rev = gix_to_git2_oid(rev)?;
         const MIN_ABBREV_LEN: usize = 7; // this is git/libgit2's default
         let odb = self.repo.odb()?;
         let mut len = MIN_ABBREV_LEN;
@@ -226,58 +229,27 @@ impl GitDatabase {
     }
 
     /// Checks if the database contains the object of this `oid`..
-    pub fn contains(&self, oid: git2::Oid) -> bool {
+    pub fn contains(&self, oid: gix::ObjectId) -> bool {
         self.repo.revparse_single(&oid.to_string()).is_ok()
     }
 
     /// [`resolve_ref`]s this reference with this database.
-    pub fn resolve(&self, r: &GitReference) -> CargoResult<git2::Oid> {
-        resolve_ref(r, &self.repo)
+    pub fn resolve(&self, r: &GitReference, gctx: &GlobalContext) -> CargoResult<gix::ObjectId> {
+        resolve_ref(r, &self.repo, gctx)
     }
 }
 
 /// Resolves [`GitReference`] to an object ID with objects the `repo` currently has.
-pub fn resolve_ref(gitref: &GitReference, repo: &git2::Repository) -> CargoResult<git2::Oid> {
-    let id = match gitref {
-        // Note that we resolve the named tag here in sync with where it's
-        // fetched into via `fetch` below.
-        GitReference::Tag(s) => (|| -> CargoResult<git2::Oid> {
-            let refname = format!("refs/remotes/origin/tags/{}", s);
-            let id = repo.refname_to_id(&refname)?;
-            let obj = repo.find_object(id, None)?;
-            let obj = obj.peel(ObjectType::Commit)?;
-            Ok(obj.id())
-        })()
-        .with_context(|| format!("failed to find tag `{}`", s))?,
-
-        // Resolve the remote name since that's all we're configuring in
-        // `fetch` below.
-        GitReference::Branch(s) => {
-            let name = format!("origin/{}", s);
-            let b = repo
-                .find_branch(&name, git2::BranchType::Remote)
-                .with_context(|| format!("failed to find branch `{}`", s))?;
-            b.get()
-                .target()
-                .ok_or_else(|| anyhow::format_err!("branch `{}` did not have a target", s))?
-        }
-
-        // We'll be using the HEAD commit
-        GitReference::DefaultBranch => {
-            let head_id = repo.refname_to_id("refs/remotes/origin/HEAD")?;
-            let head = repo.find_object(head_id, None)?;
-            head.peel(ObjectType::Commit)?.id()
-        }
-
-        GitReference::Rev(s) => {
-            let obj = repo.revparse_single(s)?;
-            match obj.as_tag() {
-                Some(tag) => tag.target_id(),
-                None => obj.id(),
-            }
-        }
-    };
-    Ok(id)
+pub fn resolve_ref(
+    gitref: &GitReference,
+    repo: &git2::Repository,
+    gctx: &GlobalContext,
+) -> CargoResult<gix::ObjectId> {
+    if should_resolve_ref_with_cli(gctx) {
+        resolve_ref_with_cli(gitref, repo.path())
+    } else {
+        resolve_ref_with_libgit2(gitref, repo)
+    }
 }
 
 impl<'a> GitCheckout<'a> {
@@ -293,8 +265,8 @@ impl<'a> GitCheckout<'a> {
     ) -> GitCheckout<'a> {
         let path = repo.workdir().unwrap_or_else(|| repo.path());
         GitCheckout {
-            path: path.to_path_buf(),
             database,
+            path: path.to_path_buf(),
             revision,
             repo,
         }
@@ -875,7 +847,7 @@ enum FastPathRev {
     UpToDate,
     /// The following SHA must be fetched in order for the local rev to become
     /// up to date.
-    NeedsFetch(Oid),
+    NeedsFetch(gix::ObjectId),
     /// Don't know whether local rev is up to date. We'll fetch _all_ branches
     /// and tags from the server and see what happens.
     Indeterminate,
@@ -906,7 +878,7 @@ fn github_fast_path(
         return Ok(FastPathRev::Indeterminate);
     }
 
-    let local_object = resolve_ref(reference, repo).ok();
+    let local_object = resolve_ref(reference, repo, gctx).ok();
 
     let github_branch_name = match reference {
         GitReference::Branch(branch) => branch,
@@ -1096,7 +1068,7 @@ fn looks_like_commit_hash(rev: &str) -> bool {
 }
 
 /// Whether `rev` is a shorter hash of `oid`.
-fn is_short_hash_of(rev: &str, oid: Oid) -> bool {
+fn is_short_hash_of(rev: &str, oid: gix::ObjectId) -> bool {
     let long_hash = oid.to_string();
     match long_hash.get(..rev.len()) {
         Some(truncated_long_hash) => truncated_long_hash.eq_ignore_ascii_case(rev),
@@ -1273,20 +1245,176 @@ mod tests {
         // Unparsable input should also return None.
         assert_eq!(scp_to_ssh("not-a-url"), None);
     }
+
+    const FULL_SHA1: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn rev_to_oid_accepts_full_sha1() {
+        assert_eq!(rev_to_oid(FULL_SHA1).unwrap().to_string(), FULL_SHA1);
+    }
+
+    #[test]
+    fn rev_to_oid_accepts_uppercase_sha1() {
+        let upper = FULL_SHA1.to_ascii_uppercase();
+        assert_eq!(rev_to_oid(&upper).unwrap().to_string(), FULL_SHA1);
+    }
+
+    #[test]
+    fn rev_to_oid_rejects_short_hash() {
+        // libgit2 used to zero-pad these (#13188)
+        assert!(rev_to_oid("0123456").is_none());
+    }
+
+    #[test]
+    fn rev_to_oid_rejects_wrong_length() {
+        assert!(rev_to_oid(&FULL_SHA1[..39]).is_none());
+        assert!(rev_to_oid(&format!("{FULL_SHA1}8")).is_none());
+    }
+
+    #[test]
+    fn rev_to_oid_rejects_non_hex() {
+        let bad = format!("{}g", &FULL_SHA1[..39]);
+        assert!(rev_to_oid(&bad).is_none());
+    }
+
+    #[test]
+    fn rev_to_oid_sha256_length() {
+        // only SHA1 is enabled for now
+        let sha256 = "0123456789abcdef".repeat(4);
+        assert!(rev_to_oid(&sha256).is_none());
+    }
+
+    #[test]
+    fn is_short_hash_of_matches_prefix() {
+        let oid = rev_to_oid(FULL_SHA1).unwrap();
+        assert!(is_short_hash_of("0123456", oid));
+        assert!(is_short_hash_of("0123456789ABCDEF", oid));
+        assert!(is_short_hash_of(FULL_SHA1, oid));
+    }
+
+    #[test]
+    fn is_short_hash_of_rejects_mismatch() {
+        let oid = rev_to_oid(FULL_SHA1).unwrap();
+        assert!(!is_short_hash_of("1234567", oid));
+        assert!(!is_short_hash_of(&format!("{FULL_SHA1}0"), oid));
+    }
+
+    struct ResolveFixture {
+        _dir: tempfile::TempDir,
+        repo: git2::Repository,
+        first: gix::ObjectId,
+        second: gix::ObjectId,
+        annotated_tag: git2::Oid,
+    }
+
+    fn resolve_fixture() -> ResolveFixture {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init_bare(dir.path()).unwrap();
+        let (first, second, annotated_tag) = {
+            let sig = git2::Signature::new("t", "t@example.com", &git2::Time::new(0, 0)).unwrap();
+            let tree_id = repo.treebuilder(None).unwrap().write().unwrap();
+            let tree = repo.find_tree(tree_id).unwrap();
+            let first = repo.commit(None, &sig, &sig, "first", &tree, &[]).unwrap();
+            let parent = repo.find_commit(first).unwrap();
+            let second = repo
+                .commit(None, &sig, &sig, "second", &tree, &[&parent])
+                .unwrap();
+            repo.reference("refs/remotes/origin/main", second, false, "")
+                .unwrap();
+            repo.reference_symbolic(
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+                false,
+                "",
+            )
+            .unwrap();
+            repo.reference("refs/remotes/origin/tags/light", first, false, "")
+                .unwrap();
+            let tag = repo
+                .tag_annotation_create("annotated", parent.as_object(), &sig, "msg")
+                .unwrap();
+            repo.reference("refs/remotes/origin/tags/annotated", tag, false, "")
+                .unwrap();
+            (first, second, tag)
+        };
+        ResolveFixture {
+            _dir: dir,
+            repo,
+            first: gix::ObjectId::try_from(first.as_bytes()).unwrap(),
+            second: gix::ObjectId::try_from(second.as_bytes()).unwrap(),
+            annotated_tag,
+        }
+    }
+
+    /// Resolves `r` with libgit2 and, if `git` is installed, with the git
+    /// CLI too, and checks that both agree.
+    fn resolve(f: &ResolveFixture, r: GitReference) -> Option<gix::ObjectId> {
+        let libgit2 = resolve_ref_with_libgit2(&r, &f.repo).ok();
+        if git_version().is_some() {
+            let cli = resolve_ref_with_cli(&r, f.repo.path()).ok();
+            assert_eq!(cli, libgit2, "git CLI and libgit2 disagree on {r:?}");
+        }
+        libgit2
+    }
+    #[test]
+    fn resolve_ref_cases() {
+        let f = resolve_fixture();
+        let full = f.first.to_string();
+        let cases = [
+            // Branches and default branch
+            (GitReference::Branch("main".into()), Some(f.second)),
+            (GitReference::DefaultBranch, Some(f.second)),
+            // Tags peel to the tagged commit
+            (GitReference::Tag("light".into()), Some(f.first)),
+            (GitReference::Tag("annotated".into()), Some(f.first)),
+            // Revs - hash, ref names, tag objects
+            (GitReference::Rev(full.clone()), Some(f.first)),
+            (GitReference::Rev(full[..7].into()), Some(f.first)),
+            (
+                GitReference::Rev("refs/remotes/origin/main".into()),
+                Some(f.second),
+            ),
+            (
+                GitReference::Rev(f.annotated_tag.to_string()),
+                Some(f.first),
+            ),
+            // libgit2 already accepts revision syntax in `rev`.
+            (
+                GitReference::Rev("refs/remotes/origin/main~1".into()),
+                Some(f.first),
+            ),
+            // Missing refs
+            (GitReference::Branch("nope".into()), None),
+            (GitReference::Tag("nope".into()), None),
+            (GitReference::Rev("nope".into()), None),
+            // ~, ^ and : aren't valid in branch or tag names
+            (GitReference::Branch("main~1".into()), None),
+            (GitReference::Branch("main^".into()), None),
+            (GitReference::Branch("main:filename".into()), None),
+            (GitReference::Tag("light~1".into()), None),
+        ];
+        for (r, expected) in cases {
+            assert_eq!(resolve(&f, r.clone()), expected, "{r:?}");
+        }
+    }
 }
 
-/// Turns a full commit hash revision into an oid.
+/// Parses a full hex object ID
 ///
-/// Git object ID is supposed to be a hex string of 20 (SHA1) or 32 (SHA256) bytes.
-/// Its length must be double to the underlying bytes (40 or 64),
-/// otherwise libgit2 would happily zero-pad the returned oid.
+/// Unlike `libgit2`, `gix` rejects inputs that aren't exactly the length of a
+/// full hash rather than zero-padding it.
 ///
 /// See:
 ///
 /// * <https://github.com/rust-lang/cargo/issues/13188>
 /// * <https://github.com/rust-lang/cargo/issues/13968>
-pub(super) fn rev_to_oid(rev: &str) -> Option<Oid> {
-    Oid::from_str(rev)
-        .ok()
-        .filter(|oid| oid.as_bytes().len() * 2 == rev.len())
+pub(super) fn rev_to_oid(rev: &str) -> Option<gix::ObjectId> {
+    gix::ObjectId::from_hex(rev.as_bytes()).ok()
+}
+
+/// Converts a `gix` object ID to a `git2` one, for code still on libgit2.
+///
+/// Temporary while migrating off libgit2; see #17824.
+fn gix_to_git2_oid(id: gix::ObjectId) -> CargoResult<git2::Oid> {
+    Ok(git2::Oid::from_bytes(id.as_slice())?)
 }

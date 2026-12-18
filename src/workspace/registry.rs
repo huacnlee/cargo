@@ -9,8 +9,15 @@
 //! The former is just one kind of source,
 //! while the latter involves operations on the registry Web API.
 
-use cargo_util::collections::{HashMap, HashSet};
 use std::cell::RefCell;
+
+use anyhow::Context as _;
+use cargo_util::collections::{HashMap, HashSet};
+use cargo_util_terminal::report::Level;
+use futures::stream::FuturesUnordered;
+use itertools::Itertools;
+use tracing::{debug, trace};
+use url::Url;
 
 use crate::sources::IndexSummary;
 use crate::sources::config::SourceConfigMap;
@@ -22,12 +29,6 @@ use crate::util::errors::CargoResult;
 use crate::util::interning::InternedString;
 use crate::util::{CanonicalUrl, GlobalContext};
 use crate::workspace::{Dependency, PackageId, PackageSet, Patch, SourceId, Summary};
-use anyhow::Context as _;
-use cargo_util_terminal::report::Level;
-use futures::stream::FuturesUnordered;
-use itertools::Itertools;
-use tracing::{debug, trace};
-use url::Url;
 
 /// An abstraction provides a set of methods for querying source information
 /// about a group of packages, without leaking too much implementation details
@@ -198,10 +199,10 @@ impl<'gctx> PackageRegistry<'gctx> {
         Ok(PackageRegistry {
             gctx,
             sources: RefCell::new(SourceMap::new()),
-            source_ids: RefCell::new(HashMap::default()),
             overrides: RefCell::new(Vec::new()),
-            source_config,
+            source_ids: RefCell::new(HashMap::default()),
             locked: HashMap::default(),
+            source_config,
             patches: HashMap::default(),
             patches_locked: false,
             patches_available: HashMap::default(),
@@ -789,6 +790,7 @@ impl<'gctx> Registry for PackageRegistry<'gctx> {
                     n += 1;
                     match summary {
                         IndexSummary::Candidate(summary)
+                        | IndexSummary::Unavailable(summary)
                         | IndexSummary::Yanked(summary)
                         | IndexSummary::Offline(summary)
                         | IndexSummary::Unsupported(summary, _)

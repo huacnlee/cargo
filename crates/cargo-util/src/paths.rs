@@ -1,7 +1,5 @@
 //! Various utilities for working with files and paths.
 
-use anyhow::{Context, Result};
-use filetime::FileTime;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions};
@@ -9,6 +7,9 @@ use std::io;
 use std::io::prelude::*;
 use std::iter;
 use std::path::{Component, Path, PathBuf};
+
+use anyhow::{Context, Result};
+use filetime::FileTime;
 use tempfile::Builder as TempFileBuilder;
 
 /// Joins paths into a string suitable for the `PATH` environment variable.
@@ -641,37 +642,7 @@ fn _link_or_copy(src: &Path, dst: &Path) -> Result<()> {
         };
         symlink(src, dst)
     } else {
-        if cfg!(target_os = "macos") {
-            // There seems to be a race condition with APFS when hard-linking
-            // binaries. Gatekeeper does not have signing or hash information
-            // stored in kernel when running the process. Therefore killing it.
-            // This problem does not appear when copying files as kernel has
-            // time to process it. Note that: fs::copy on macos is using
-            // CopyOnWrite (syscall fclonefileat) which should be as fast as
-            // hardlinking. See these issues for the details:
-            //
-            // * https://github.com/rust-lang/cargo/issues/7821
-            // * https://github.com/rust-lang/cargo/issues/10060
-            fs::copy(src, dst).map_or_else(
-                |e| {
-                    if e.raw_os_error()
-                        .map_or(false, |os_err| os_err == 35 /* libc::EAGAIN */)
-                    {
-                        tracing::info!("copy failed {e:?}. falling back to fs::hard_link");
-
-                        // Working around an issue copying too fast with zfs (probably related to
-                        // https://github.com/openzfsonosx/zfs/issues/809)
-                        // See https://github.com/rust-lang/cargo/issues/13838
-                        fs::hard_link(src, dst)
-                    } else {
-                        Err(e)
-                    }
-                },
-                |_| Ok(()),
-            )
-        } else {
-            fs::hard_link(src, dst)
-        }
+        fs::hard_link(src, dst)
     };
     link_result
         .or_else(|err| {
@@ -829,6 +800,7 @@ fn exclude_from_content_indexing(path: &Path) {
     {
         use std::iter::once;
         use std::os::windows::prelude::OsStrExt;
+
         use windows_sys::Win32::Storage::FileSystem::{
             FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, GetFileAttributesW, SetFileAttributesW,
         };
@@ -853,9 +825,10 @@ fn exclude_from_time_machine_and_cloud_sync(_: &Path) {}
 #[cfg(target_os = "macos")]
 /// Marks files or directories as excluded from Time Machine and iCloud Drive on macOS
 fn exclude_from_time_machine_and_cloud_sync(path: &Path) {
+    use std::ptr;
+
     use core_foundation::base::TCFType;
     use core_foundation::{number, string, url};
-    use std::ptr;
 
     let path = match url::CFURL::from_path(path, false) {
         Some(url) => url,
@@ -1063,9 +1036,10 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn test_remove_symlink_dir() {
-        use super::*;
         use std::fs;
         use std::os::windows::fs::symlink_dir;
+
+        use super::*;
 
         let tmpdir = tempfile::tempdir().unwrap();
         let dir_path = tmpdir.path().join("testdir");
@@ -1086,9 +1060,10 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn test_remove_symlink_file() {
-        use super::*;
         use std::fs;
         use std::os::windows::fs::symlink_file;
+
+        use super::*;
 
         let tmpdir = tempfile::tempdir().unwrap();
         let file_path = tmpdir.path().join("testfile");

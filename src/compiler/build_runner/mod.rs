@@ -1,17 +1,12 @@
 //! [`BuildRunner`] is the mutable state used during the build process.
 
-use cargo_util::collections::{HashMap, HashSet};
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::compiler::compilation::{self, UnitOutput};
-use crate::compiler::locking::LockManager;
-use crate::compiler::{self, Unit, UserIntent, artifact};
-use crate::util::cache_lock::CacheLockMode;
-use crate::util::errors::CargoResult;
-use crate::workspace::PackageId;
 use anyhow::{Context as _, bail};
+use cargo_util::collections::{HashMap, HashSet};
 use cargo_util::paths;
 use cargo_util_terminal::report::{Level, Message};
 use filetime::FileTime;
@@ -27,9 +22,16 @@ use super::lto::Lto;
 use super::unit_graph::UnitDep;
 use super::unused_deps::UnusedDepState;
 use super::{BuildContext, Compilation, CompileKind, CompileMode, Executor, FileFlavor};
+use crate::compiler::compilation::{self, UnitOutput};
+use crate::compiler::locking::LockManager;
+use crate::compiler::{self, Unit, UserIntent, artifact};
+use crate::util::cache_lock::CacheLockMode;
+use crate::util::errors::CargoResult;
+use crate::workspace::PackageId;
 
 mod compilation_files;
 use self::compilation_files::CompilationFiles;
+
 pub use self::compilation_files::{Metadata, OutputFile, UnitHash};
 
 /// Collection of all the stuff that is needed to perform a build.
@@ -55,6 +57,9 @@ pub struct BuildRunner<'a, 'gctx> {
     pub mtime_cache: HashMap<PathBuf, FileTime>,
     /// Cache of file checksums to reduce filesystem reads.
     pub checksum_cache: HashMap<PathBuf, Checksum>,
+    /// Cache of canonical path aliases used by path remapping.
+    /// Assumes path resolution remains stable during the build.
+    pub(super) canonical_path_alias_cache: RefCell<HashMap<PathBuf, Option<PathBuf>>>,
     /// A set used to track which units have been compiled.
     /// A unit may appear in the job graph multiple times as a dependency of
     /// multiple packages, but it only needs to run once.
@@ -102,6 +107,9 @@ pub struct BuildRunner<'a, 'gctx> {
     /// Path packages whose units are keyed by their files' content, so all
     /// checkouts of a repository share them.
     pub shared_units: Option<super::shared_units::SharedUnits>,
+    /// The hashes of the unit outputs (not the individual objects) that were used
+    /// during the build.
+    pub object_storage_outputs: BTreeSet<String>,
 }
 
 impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
@@ -144,12 +152,13 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             bcx,
             compilation: Compilation::new(bcx)?,
             build_script_outputs: Arc::new(Mutex::new(BuildScriptOutputs::default())),
+            build_explicit_deps: HashMap::default(),
             fingerprints: HashMap::default(),
             mtime_cache: HashMap::default(),
             checksum_cache: HashMap::default(),
+            canonical_path_alias_cache: RefCell::default(),
             compiled: HashSet::default(),
             build_scripts: HashMap::default(),
-            build_explicit_deps: HashMap::default(),
             jobserver,
             primary_packages: HashSet::default(),
             files: None,
@@ -161,6 +170,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             lock_manager: Arc::new(LockManager::new()),
             cache_key_env: (!inputs.is_empty()).then(|| crate::util::hash_u64(inputs)),
             shared_units: None,
+            object_storage_outputs: BTreeSet::new(),
         })
     }
 
@@ -481,7 +491,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         self.record_units_requiring_metadata();
         self.shared_units = super::shared_units::SharedUnits::new(self.bcx)?;
 
-        let files = CompilationFiles::new(self, host_layout, targets);
+        let files = CompilationFiles::new(self, host_layout, targets)?;
         self.files = Some(files);
         Ok(())
     }

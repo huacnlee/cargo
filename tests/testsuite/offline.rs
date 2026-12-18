@@ -1,12 +1,13 @@
 //! Tests for --offline flag.
 
-use crate::prelude::*;
 use cargo::workspace::SourceId;
 use cargo_test_support::{
     Execs, basic_manifest, git, main_file, paths, project,
     registry::{self, Package, RegistryBuilder},
     str,
 };
+
+use crate::prelude::*;
 
 #[cargo_test]
 fn offline_unused_target_dep() {
@@ -77,6 +78,54 @@ Caused by:
 "#]])
         .with_status(101)
         .run();
+}
+
+#[cargo_test]
+fn offline_avoids_unavailable() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "foo"
+            version = "0.1.0"
+            edition = "2015"
+            [dependencies]
+            bar = "1.0"
+            "#,
+        )
+        .file("src/lib.rs", "")
+        .build();
+
+    // First, pull an available version of 1.0.0 into cache
+    Package::new("bar", "1.0.0").publish();
+    p.cargo("check")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .run();
+
+    // Then, seed the cache with 1.0.0 as unavailable, and an available 1.0.1
+    registry::registry_path().join("3/b/bar").rm_rf();
+    Package::new("bar", "1.0.0")
+        .availability(Package::UNAVAILABLE)
+        .publish();
+    Package::new("bar", "1.0.1").publish();
+
+    p.cargo("update")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .run();
+
+    // Remove the lockfile so offline resolution must choose a version from the cache.
+    p.root().join("Cargo.lock").rm_rf();
+
+    p.cargo("generate-lockfile --offline")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .run();
+
+    let lockfile = p.read_lockfile();
+    assert!(lockfile.contains("\nname = \"bar\"\nversion = \"1.0.1\""));
 }
 
 #[cargo_test]

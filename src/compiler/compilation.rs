@@ -1,6 +1,5 @@
 //! Type definitions for the result of a compilation.
 
-use cargo_util::collections::HashMap;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -8,6 +7,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use cargo_platform::CfgExpr;
+use cargo_util::collections::HashMap;
 use cargo_util::{ProcessBuilder, paths};
 
 use crate::compiler::BuildContext;
@@ -190,20 +190,20 @@ impl<'gctx> Compilation<'gctx> {
             linkers.insert(kind, target_linker(bcx, kind)?);
         }
         Ok(Compilation {
-            native_dirs: BTreeSet::new(),
-            root_output: HashMap::default(),
-            dylibs_path: HashMap::default(),
-            sysroot_target_libdir,
             tests: Vec::new(),
             binaries: Vec::new(),
             cdylibs: Vec::new(),
             root_crate_names: Vec::new(),
+            native_dirs: BTreeSet::new(),
+            root_output: HashMap::default(),
+            dylibs_path: HashMap::default(),
+            sysroot_target_libdir,
             extra_env: HashMap::default(),
             to_doc_test: Vec::new(),
             rustdoc_fingerprints: None,
             rustdocflags,
-            gctx: bcx.gctx,
             host,
+            gctx: bcx.gctx,
             rustc_process,
             rustc_workspace_wrapper_process,
             primary_rustc_process,

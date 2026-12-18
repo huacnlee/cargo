@@ -1,5 +1,13 @@
 //! See [`GitSource`].
 
+use std::cell::RefCell;
+use std::fmt::{self, Debug, Formatter};
+
+use anyhow::Context as _;
+use cargo_util::paths::exclude_from_backups_and_indexing;
+use tracing::trace;
+use url::Url;
+
 use crate::sources::IndexSummary;
 use crate::sources::RecursivePathSource;
 use crate::sources::git::utils::GitDatabase;
@@ -17,12 +25,6 @@ use crate::workspace::GitReference;
 use crate::workspace::SourceId;
 use crate::workspace::global_cache_tracker;
 use crate::workspace::{Dependency, Package, PackageId};
-use anyhow::Context as _;
-use cargo_util::paths::exclude_from_backups_and_indexing;
-use std::cell::RefCell;
-use std::fmt::{self, Debug, Formatter};
-use tracing::trace;
-use url::Url;
 
 /// `GitSource` contains one or more packages gathering from a Git repository.
 /// Under the hood it uses [`RecursivePathSource`] to discover packages inside the
@@ -182,7 +184,7 @@ impl<'gctx> GitSource<'gctx> {
     ///
     /// This won't fetch anything if the required revision is
     /// already available locally.
-    pub(crate) fn fetch_db(&self, is_submodule: bool) -> CargoResult<(GitDatabase, git2::Oid)> {
+    pub(crate) fn fetch_db(&self, is_submodule: bool) -> CargoResult<(GitDatabase, gix::ObjectId)> {
         let db_path = self.gctx.git_db_path().join(&self.ident);
         let db_path = db_path.into_path_unlocked();
 
@@ -201,7 +203,7 @@ impl<'gctx> GitSource<'gctx> {
                     .gctx
                     .offline_flag()
                     .expect("always present when `!network_allowed`");
-                let rev = db.resolve(&git_ref).with_context(|| {
+                let rev = db.resolve(&git_ref, self.gctx).with_context(|| {
                     format!(
                         "failed to lookup reference in preexisting repository, and \
                          can't check for updates in offline mode ({offline_flag})"
@@ -312,7 +314,7 @@ enum Revision {
     /// [Git reference]: https://git-scm.com/book/en/v2/Git-Internals-Git-References
     Deferred(GitReference),
     /// A locked revision of the actual Git commit object ID.
-    Locked(git2::Oid),
+    Locked(gix::ObjectId),
 }
 
 impl Revision {

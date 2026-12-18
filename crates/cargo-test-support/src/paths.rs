@@ -390,6 +390,8 @@ fn build_dir_ignored_path_patterns() -> Vec<String> {
         "[..].dSYM/[..]",
         // Ignore Windows debug symbols files (.pdb)
         "[..].pdb",
+        // The fork's per-checkout lock, see `compiler::layout::lock_checkout`.
+        "[..]/.cargo-checkout-lock-[..]",
     ]
     .into_iter()
     .map(ToString::to_string)

@@ -441,6 +441,17 @@
             }
           ]
         },
+        "cache-key-env": {
+          "description": "Environment variables whose values distinguish cached build units.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StringList"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "gc": {
           "description": "Automatic garbage collection of stale build units in the build-dir.",
           "anyOf": [
@@ -1731,6 +1742,12 @@
             "null"
           ]
         },
+        "graphics": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "progress": {
           "anyOf": [
             {
@@ -1739,12 +1756,6 @@
             {
               "type": "null"
             }
-          ]
-        },
-        "graphics": {
-          "type": [
-            "boolean",
-            "null"
           ]
         }
       }

@@ -1,7 +1,7 @@
 //! [`BuildRunner`] is the mutable state used during the build process.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -101,6 +101,9 @@ pub struct BuildRunner<'a, 'gctx> {
     /// Manages locks for build units when fine grain locking is enabled.
     pub lock_manager: Arc<LockManager>,
 
+    /// Hash of the configured build inputs common to every unit.
+    cache_key_env: Option<u64>,
+
     /// Path packages whose units are keyed by their files' content, so all
     /// checkouts of a repository share them.
     pub shared_units: Option<super::shared_units::SharedUnits>,
@@ -129,6 +132,22 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             }
         };
 
+        // Resolve [env] overrides once. Config layers can repeat or reorder
+        // names. Absent variables should leave the usual cache keys intact.
+        let mut inputs = BTreeMap::new();
+        if let Some(names) = &bcx.gctx.build_config()?.cache_key_env {
+            let overrides = bcx.gctx.env_config()?;
+            for name in names.as_slice() {
+                let value = overrides
+                    .get(name)
+                    .map(|v| v.as_os_str())
+                    .or_else(|| bcx.gctx.get_env_os(name));
+                if let Some(value) = value {
+                    inputs.insert(name, value);
+                }
+            }
+        }
+
         Ok(Self {
             bcx,
             compilation: Compilation::new(bcx)?,
@@ -149,6 +168,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             failed_scrape_units: Arc::new(Mutex::new(HashSet::default())),
             unused_dep_state: UnusedDepState::new(bcx),
             lock_manager: Arc::new(LockManager::new()),
+            cache_key_env: (!inputs.is_empty()).then(|| crate::util::hash_u64(inputs)),
             shared_units: None,
             object_storage_outputs: BTreeSet::new(),
         })

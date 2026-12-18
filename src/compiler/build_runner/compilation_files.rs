@@ -439,12 +439,12 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
     }
 
     /// The path rustc is given as `--out-dir` for a unit whose output
-    /// directory changes on every edit: a symlink in `.out/`, shared by every
-    /// checkout and pointed at the output directory before each compile.
-    /// rustc's incremental cache records the output directory, and codegens
-    /// every module again when it changes.
+    /// directory changes on every edit: a symlink (Unix) or directory junction
+    /// (Windows) in `.out/`, shared by every checkout and pointed at the
+    /// output directory before each compile. rustc's incremental cache records
+    /// the output directory, and codegens every module again when it changes.
     pub fn out_dir_link(&self, unit: &Unit) -> Option<PathBuf> {
-        if !cfg!(unix)
+        if !cfg!(any(unix, windows))
             || unit.mode.is_doc()
             || unit.mode.is_doc_scrape()
             || unit.mode.is_doc_test()

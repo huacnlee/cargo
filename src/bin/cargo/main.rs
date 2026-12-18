@@ -1,13 +1,23 @@
-use cargo::util::{self, CargoResult, closest_msg, command_prelude};
-use cargo::workspace::features;
-use cargo_util::{ProcessBuilder, ProcessError};
-use cargo_util_schemas::manifest::StringOrVec;
-use cargo_util_terminal::Shell;
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use cargo::util::{self, CargoResult, closest_msg, command_prelude};
+use cargo::workspace::features;
+use cargo_util::{ProcessBuilder, ProcessError};
+use cargo_util_schemas::manifest::StringOrVec;
+use cargo_util_terminal::Shell;
+use same_file::is_same_file;
+#[cfg(feature = "jemalloc")]
+use tikv_jemallocator::Jemalloc;
+
+// Uses the Jemalloc memory allocator as the Rust global allocator
+// when the jemalloc feature is enabled.
+#[cfg(feature = "jemalloc")]
+#[global_allocator]
+static GLOBAL: Jemalloc = Jemalloc;
 
 mod cli;
 mod commands;
@@ -280,7 +290,9 @@ fn execute_external_subcommand(gctx: &GlobalContext, cmd: &str, args: &[&OsStr])
             let err = if cmd.starts_with('+') {
                 anyhow::format_err!(
                     "no such command: `{cmd}`\n\n\
-                    help: invoke `cargo` through `rustup` to handle `+toolchain` directives{script_suggestion}",
+                    note: `+toolchain` overrides are handled by rustup\n\
+                    help: invoke `cargo` through the rustup proxy\n\
+                    help: alternatively, run `rustup run <toolchain> cargo <args>`{script_suggestion}",
                 )
             } else {
                 let suggestions = list_commands(gctx);
@@ -300,6 +312,19 @@ fn execute_external_subcommand(gctx: &GlobalContext, cmd: &str, args: &[&OsStr])
             return Err(CliError::new(err, 101));
         }
     };
+
+    let is_current_exe = env::current_exe()
+        .and_then(|exe| Ok(is_same_file(&command, &exe)?))
+        .unwrap_or_default();
+    if is_current_exe {
+        let err = anyhow::format_err!(
+            "no such command: `{cmd}`\n\n\
+            help: `cargo-{cmd}` exists but is cargo itself\n\
+            help: `cargo-{cmd} {cmd}` would infinitely recurse",
+        );
+        return Err(CliError::new(err, 101));
+    }
+
     execute_subcommand(gctx, Some(&command), args)
 }
 

@@ -10,6 +10,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use cargo_util::ProcessBuilder;
+use cargo_util::collections::HashSet;
 use cargo_util_schemas::manifest::TomlTrimPaths;
 use serde::Serialize;
 use tracing::debug;
@@ -19,7 +20,6 @@ use super::Unit;
 use crate::util::errors::CargoResult;
 use crate::util::hex;
 use crate::util::path_args;
-use cargo_util::collections::HashSet;
 
 /// The current version of the unremap file.
 const CURRENT_UNREMAP_VERSION: u8 = 1;
@@ -124,10 +124,50 @@ pub(crate) fn remap_path(
 
 /// Like [`trim_paths_remap`] but yields `(from, to)` pairs.
 fn remap_pairs(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> impl Iterator<Item = RemapPair> {
-    package_remap(build_runner, unit).into_iter().chain([
-        build_dir_remap(build_runner, unit),
-        sysroot_remap(build_runner, unit),
-    ])
+    let package = package_remap(build_runner, unit);
+    let build_dir = build_dir_remap(build_runner, unit);
+
+    // Treat canonicalized paths as fallback mappings.
+    let aliases: Vec<_> = package
+        .iter()
+        .chain([&build_dir])
+        .flat_map(|(from, to)| canonical_alias_pairs(build_runner, from, to))
+        .collect();
+
+    // The sysroot path is what rustc reports to us, so it needs no
+    // canonicalization.
+    let sysroot = sysroot_remap(build_runner, unit);
+
+    aliases
+        .into_iter()
+        .chain(package)
+        .chain([build_dir, sysroot])
+}
+
+/// Generate an additional remap rule for a canonical path spelling.
+fn canonical_alias_pairs(
+    build_runner: &BuildRunner<'_, '_>,
+    from: &Path,
+    to: &str,
+) -> Option<RemapPair> {
+    if !from.is_absolute() {
+        return None;
+    }
+
+    canonical_path_alias(build_runner, from).map(|from| (from, to.to_owned()))
+}
+
+/// Cache canonical path aliases for the duration of the build.
+fn canonical_path_alias(build_runner: &BuildRunner<'_, '_>, path: &Path) -> Option<PathBuf> {
+    let mut cache = build_runner.canonical_path_alias_cache.borrow_mut();
+    cache
+        .entry(path.to_path_buf())
+        .or_insert_with(|| {
+            path.canonicalize()
+                .ok()
+                .filter(|canonical| canonical != path)
+        })
+        .clone()
 }
 
 fn join_remap((from, to): RemapPair) -> OsString {
@@ -263,8 +303,8 @@ fn git_checkout<'a>(
 }
 
 /// Remap all paths pointing to `build.build-dir`,
-/// i.e., `[BUILD_DIR]/debug/deps/foo-[HASH].dwo` would be remapped to
-/// `/cargo/build-dir/debug/deps/foo-[HASH].dwo`
+/// i.e., `[BUILD_DIR]/debug/build/foo/[HASH]/out/foo-[HASH].dwo` would be remapped to
+/// `/cargo/build-dir/debug/build/foo/[HASH]/out/foo-[HASH].dwo`
 /// (note the `/cargo/build-dir` prefix).
 ///
 /// This covers scenarios like:

@@ -1,6 +1,8 @@
 //! Tests for the `cargo clean` command.
 
-use crate::prelude::*;
+use std::env;
+use std::path::{Path, PathBuf};
+
 use cargo_test_support::compare::assert_e2e;
 use cargo_test_support::registry::Package;
 use cargo_test_support::str;
@@ -8,8 +10,8 @@ use cargo_test_support::{
     basic_bin_manifest, basic_manifest, git, main_file, project, project_in, rustc_host,
 };
 use glob::GlobError;
-use std::env;
-use std::path::{Path, PathBuf};
+
+use crate::prelude::*;
 
 #[cargo_test]
 fn cargo_clean_simple() {
@@ -353,6 +355,18 @@ fn get_fingerprints_without_hashes(fingerprint_path: &Path) -> Vec<String> {
                 .expect("fingerprint name should be UTF-8")
         })
         .collect()
+}
+
+#[cargo_test]
+fn clean_debug() {
+    let p = project().file("src/main.rs", "fn main() {}").build();
+    p.cargo("build --debug").run();
+    p.cargo("build --release").run();
+    assert!(p.bin("foo").is_file());
+
+    p.cargo("clean --debug").run();
+    assert!(!p.bin("foo").exists());
+    assert!(p.release_bin("foo").is_file());
 }
 
 #[cargo_test]

@@ -1,10 +1,23 @@
-use cargo_util::collections::HashMap;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::SeekFrom;
 use std::io::prelude::*;
 use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, bail};
+use cargo_util::collections::HashMap;
+use cargo_util::paths;
+use cargo_util_schemas::index::{IndexPackage, RegistryDependency};
+use cargo_util_schemas::messages;
+use cargo_util_terminal::report::{Group, Level};
+use cargo_util_terminal::{Shell, Verbosity};
+use flate2::{Compression, GzBuilder};
+use futures::TryStreamExt;
+use futures::stream::FuturesUnordered;
+use tar::{Builder, EntryType, Header, HeaderMode};
+use tracing::debug;
+use unicase::Ascii as UncasedAscii;
 
 use crate::context::JobsConfig;
 use crate::ops::lockfile::LOCKFILE_NAME;
@@ -33,18 +46,6 @@ use crate::workspace::manifest::Target;
 use crate::workspace::parser::prepare_for_publish;
 use crate::workspace::{Package, PackageId, PackageSet, SourceId};
 use crate::{drop_println, ops};
-use anyhow::{Context as _, bail};
-use cargo_util::paths;
-use cargo_util_schemas::index::{IndexPackage, RegistryDependency};
-use cargo_util_schemas::messages;
-use cargo_util_terminal::report::{Group, Level};
-use cargo_util_terminal::{Shell, Verbosity};
-use flate2::{Compression, GzBuilder};
-use futures::TryStreamExt;
-use futures::stream::FuturesUnordered;
-use tar::{Builder, EntryType, Header, HeaderMode};
-use tracing::debug;
-use unicase::Ascii as UncasedAscii;
 
 mod vcs;
 mod verify;
@@ -297,8 +298,8 @@ fn do_package<'a>(
     let mut outputs: Vec<(Package, PackageOpts<'_>, FileLock)> = Vec::new();
     for (pkg, cli_features) in sorted_pkgs {
         let opts = PackageOpts {
-            cli_features: cli_features.clone(),
             to_package: ops::Packages::Default,
+            cli_features: cli_features.clone(),
             ..opts.clone()
         };
         let ar_files = prepare_archive(ws, &pkg, &opts)?;
@@ -1136,8 +1137,8 @@ impl<'a> TmpRegistry<'a> {
         let _lock = root.open_rw_exclusive_create(".cargo-lock", gctx, "temporary registry")?;
         let slf = Self {
             gctx,
-            root,
             upstream,
+            root,
             checksums: HashMap::default(),
             _lock,
         };
@@ -1232,6 +1233,7 @@ impl<'a> TmpRegistry<'a> {
             features2: None,
             cksum,
             yanked: None,
+            availability: Default::default(),
             links: new_crate.links.map(|x| x.into()),
             rust_version: None,
             pubtime: None,

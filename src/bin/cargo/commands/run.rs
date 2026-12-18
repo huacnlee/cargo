@@ -2,7 +2,6 @@ use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::path::Path;
 
-use crate::command_prelude::*;
 use cargo::ops::{self, CompileFilter, Packages};
 use cargo::util::closest;
 use cargo::workspace::Workspace;
@@ -10,6 +9,8 @@ use cargo_util::ProcessError;
 use cargo_util::is_glob_pattern;
 use cargo_util_terminal::Verbosity;
 use itertools::Itertools as _;
+
+use crate::command_prelude::*;
 
 pub fn cli() -> Command {
     subcommand("run")
@@ -34,8 +35,8 @@ pub fn cli() -> Command {
         )
         .arg_features()
         .arg_parallel()
+        .arg_debug("Build artifacts in debug mode instead of dev mode")
         .arg_release("Build artifacts in release mode, with optimizations")
-        .arg_debug("run")
         .arg_profile("Build artifacts with the specified profile")
         .arg_target_tuple("Build for the target tuple")
         .arg_target_dir()

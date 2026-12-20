@@ -1227,8 +1227,8 @@ fn remove_with_file(
     Ok(size)
 }
 
-/// Removes `--out-dir` symlinks whose unit directory is gone, and their
-/// lock files.
+/// Removes `--out-dir` links whose unit directory is gone, and their lock
+/// files.
 fn remove_dangling_out_links(profile: &Path) {
     let Ok(entries) = fs::read_dir(profile.join(OUT_LINKS_DIR)) else {
         return;
@@ -1236,7 +1236,7 @@ fn remove_dangling_out_links(profile: &Path) {
     for entry in entries.flatten() {
         let link = entry.path();
         if link.is_symlink() && !link.exists() {
-            let _ = fs::remove_file(&link);
+            let _ = shared_units::remove_out_dir_link(&link);
             let _ = fs::remove_file(link.with_extension("lock"));
         }
     }

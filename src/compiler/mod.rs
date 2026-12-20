@@ -47,6 +47,7 @@ mod lto;
 mod output_depinfo;
 mod output_sbom;
 pub mod rustdoc;
+pub(crate) mod shared_storage;
 mod shared_units;
 pub mod standard_lib;
 pub mod timings;
@@ -56,7 +57,6 @@ pub mod unit_dependencies;
 pub mod unit_graph;
 pub mod unused_deps;
 
-use cargo_util::collections::{HashMap, HashSet};
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::env;
@@ -70,10 +70,39 @@ use std::sync::{Arc, LazyLock};
 
 use anyhow::{Context as _, Error};
 use cargo_platform::{Cfg, Platform};
+use cargo_util::collections::{HashMap, HashSet};
+use cargo_util::{ExecStats, ProcessBuilder, ProcessError, paths};
 use cargo_util_schemas::core::CrateType;
+use cargo_util_schemas::manifest::TomlDebugInfo;
+use cargo_util_terminal::Verbosity;
 use cargo_util_terminal::report::{AnnotationKind, Group, Level, Renderer, Snippet};
 use regex::Regex;
+use rustfix::diagnostics::Applicability;
 use tracing::{debug, instrument, trace};
+
+use self::job_queue::{Job, JobQueue, JobState, Work};
+use self::output_depinfo::output_depinfo;
+use self::output_sbom::build_sbom;
+use self::trim_paths::trim_paths_args;
+use self::trim_paths::trim_paths_args_rustdoc;
+use self::unit_graph::UnitDep;
+use crate::compiler::future_incompat::FutureIncompatReport;
+use crate::compiler::locking::LockKey;
+use crate::compiler::shared_storage::SharedStorage;
+use crate::compiler::timings::SectionTiming;
+use crate::context::FingerprintMethod;
+use crate::diagnostics::get_key_value;
+use crate::util::OnceExt;
+use crate::util::errors::{CargoResult, VerboseError};
+use crate::util::interning::InternedString;
+use crate::util::machine_message::{self, Message};
+use crate::util::{add_path_args, internal, path_args};
+use crate::workspace::PackageId;
+use crate::workspace::Target;
+use crate::workspace::TargetKind;
+use crate::workspace::manifest::TargetSourcePath;
+use crate::workspace::profiles::{PanicStrategy, Profile, StripInner};
+use crate::workspace::{Feature, features};
 
 pub use self::build_config::UserIntent;
 pub use self::build_config::{BuildConfig, CompileMode, MessageFormat};
@@ -89,42 +118,15 @@ pub use self::compile_kind::{CompileKind, CompileKindFallback, CompileTarget};
 pub use self::crate_type::CrateTypeExt;
 pub use self::custom_build::LinkArgTarget;
 pub use self::custom_build::{BuildOutput, BuildScriptOutputs, BuildScripts, LibraryPath};
-pub(crate) use self::fingerprint::DirtyReason;
 pub use self::fingerprint::RustdocFingerprint;
 pub use self::job_queue::Freshness;
-use self::job_queue::{Job, JobQueue, JobState, Work};
-pub(crate) use self::layout::Layout;
 pub use self::lto::Lto;
-use self::output_depinfo::output_depinfo;
-use self::output_sbom::build_sbom;
-use self::trim_paths::trim_paths_args;
-use self::trim_paths::trim_paths_args_rustdoc;
-use self::unit_graph::UnitDep;
-
-use crate::compiler::future_incompat::FutureIncompatReport;
-use crate::compiler::locking::LockKey;
-use crate::compiler::timings::SectionTiming;
 pub use crate::compiler::unit::Unit;
 pub use crate::compiler::unit::UnitIndex;
 pub use crate::compiler::unit::UnitInterner;
-use crate::context::FingerprintMethod;
-use crate::diagnostics::get_key_value;
-use crate::util::OnceExt;
-use crate::util::errors::{CargoResult, VerboseError};
-use crate::util::interning::InternedString;
-use crate::util::machine_message::{self, Message};
-use crate::util::{add_path_args, internal, path_args};
-use crate::workspace::PackageId;
-use crate::workspace::Target;
-use crate::workspace::TargetKind;
-use crate::workspace::manifest::TargetSourcePath;
-use crate::workspace::profiles::{PanicStrategy, Profile, StripInner};
-use crate::workspace::{Feature, features};
 
-use cargo_util::{ExecStats, ProcessBuilder, ProcessError, paths};
-use cargo_util_schemas::manifest::TomlDebugInfo;
-use cargo_util_terminal::Verbosity;
-use rustfix::diagnostics::Applicability;
+pub(crate) use self::fingerprint::DirtyReason;
+pub(crate) use self::layout::Layout;
 
 const RUSTDOC_CRATE_VERSION_FLAG: &str = "--crate-version";
 
@@ -235,7 +237,10 @@ fn compile<'gctx>(
         // we've got everything constructed.
         fingerprint::prepare_init(build_runner, unit)?;
 
-        let job = if unit.mode.is_run_custom_build() {
+        // Set for a dirty shared unit: tells whether another Cargo built
+        // it while this one waited for its lock.
+        let mut reuse_check: Option<Arc<dyn Fn() -> bool + Send + Sync>> = None;
+        let mut job = if unit.mode.is_run_custom_build() {
             custom_build::prepare(build_runner, unit)?
         } else if unit.mode.is_doc_test() {
             // We run these targets later, so this is just a no-op for now.
@@ -256,9 +261,6 @@ fn compile<'gctx>(
                 // Need to link targets on both the dirty and fresh.
                 Ok(work.then(link_targets(build_runner, unit, true)?))
             };
-            // Set for a dirty shared unit: tells whether another Cargo built
-            // it while this one waited for its lock.
-            let mut reuse_check = None;
             job.before(if job.freshness().is_dirty() {
                 let work = if unit.mode.is_doc() || unit.mode.is_doc_scrape() {
                     rustdoc(build_runner, unit)?
@@ -290,31 +292,84 @@ fn compile<'gctx>(
                 fresh_work(build_runner)?
             });
 
-            // If -Zfine-grain-locking is enabled, we wrap the job with an upgrade to exclusive
-            // lock before starting, then downgrade to a shared lock after the job is finished.
-            if build_runner.bcx.gctx.cli_unstable().fine_grain_locking && job.freshness().is_dirty()
+            if should_dedup_out_dir(build_runner, unit)
+                && let Some(shared_storage) = build_runner.files().shared_storage()
             {
-                if let Some(lock) = lock {
-                    // Here we unlock the current shared lock to avoid deadlocking with other cargo
-                    // processes. Then we configure our compile job to take an exclusive lock
-                    // before starting. Once we are done compiling (including both rmeta and rlib)
-                    // we downgrade to a shared lock to allow other cargo's to read the build unit.
-                    // We will hold this shared lock for the remainder of compilation to prevent
-                    // other cargo from re-compiling while we are still using the unit.
-                    build_runner.lock_manager.unlock(&lock)?;
-                    let fingerprint = build_runner.files().fingerprint_file_path(unit, "");
-                    job.before(match reuse_check {
-                        Some(built_elsewhere) => {
-                            prebuild_lock_or_reuse(lock.clone(), built_elsewhere, fingerprint)
+                let cached_hash_file = build_runner
+                    .files()
+                    .fingerprint_dir(unit)
+                    .join("output-hash");
+                let out_dir = build_runner.files().out_dir(unit);
+
+                let add_deduplicate_step = |job: &mut Job| {
+                    let cached_hash_file = cached_hash_file.clone();
+                    let shared_storage = shared_storage.clone();
+                    job.after(Work::new(move |state| {
+                        if let Some(hash) = deduplicate_out_dir(&out_dir, &shared_storage) {
+                            let mut f = File::create(&cached_hash_file)?;
+                            f.write_all(hash.as_bytes())?;
+                            state.add_object_storage_output(hash);
                         }
-                        None => prebuild_lock_exclusive(lock.clone(), fingerprint),
-                    });
-                    job.after(downgrade_lock_to_shared(lock));
+                        Ok(())
+                    }));
+                };
+
+                if job.freshness().is_dirty() {
+                    _ = std::fs::remove_file(&cached_hash_file);
+
+                    add_deduplicate_step(&mut job);
+                } else {
+                    match std::fs::read_to_string(&cached_hash_file) {
+                        Ok(hash) => {
+                            // If a previous build added objects to shared storage and then they were
+                            // removed via GC, we need to re-link them into shared storage, otherwise the
+                            // manifest would be created with "dangling pointers" to objects that dont exist
+                            if !shared_storage.unit_output_exists(&hash) {
+                                add_deduplicate_step(&mut job);
+                            } else {
+                                build_runner.object_storage_outputs.insert(hash);
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            // If the unit was not deduplicated for some reason, go ahead try to deduplicate
+                            // it now.
+                            add_deduplicate_step(&mut job);
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
                 }
             }
-
             job
         };
+
+        // If -Zfine-grain-locking is enabled, we wrap the job with an upgrade to exclusive
+        // lock before starting, then downgrade to a shared lock after the job is finished.
+        // Build script runs keep the fork's behavior and are not wrapped:
+        // wrapping them deadlocks parallel builds sharing a build dir.
+        if build_runner.bcx.gctx.cli_unstable().fine_grain_locking
+            && job.freshness().is_dirty()
+            && !unit.mode.is_run_custom_build()
+            && !unit.mode.is_doc_test()
+        {
+            if let Some(lock) = lock {
+                // Here we unlock the current shared lock to avoid deadlocking with other cargo
+                // processes. Then we configure our compile job to take an exclusive lock
+                // before starting. Once we are done compiling (including both rmeta and rlib)
+                // we downgrade to a shared lock to allow other cargo's to read the build unit.
+                // We will hold this shared lock for the remainder of compilation to prevent
+                // other cargo from re-compiling while we are still using the unit.
+                build_runner.lock_manager.unlock(&lock)?;
+                let fingerprint = build_runner.files().fingerprint_file_path(unit, "");
+                job.before(match reuse_check {
+                    Some(built_elsewhere) => {
+                        prebuild_lock_or_reuse(lock.clone(), built_elsewhere, fingerprint)
+                    }
+                    None => prebuild_lock_exclusive(lock.clone(), fingerprint),
+                });
+                job.after(downgrade_lock_to_shared(lock));
+            }
+        }
+
         jobs.enqueue(build_runner, unit, job)?;
     }
 
@@ -421,10 +476,11 @@ fn rustc(
     let timestamp_file = build_runner.files().timestamp_file(unit);
     let script_metadatas = build_runner.find_build_script_metadatas(unit);
     let is_local = unit.is_local();
-    let shared_record = build_runner
-        .shared_units
-        .as_ref()
-        .and_then(|s| s.record(unit, &build_runner.files().build_unit_dir(unit)));
+    let shared_record = build_runner.shared_units.as_ref().and_then(|s| {
+        let files = build_runner.files();
+        let id = files.metadata(unit).unit_id();
+        s.record(unit, id, &files.build_unit_dir(unit))
+    });
     let out_dir_link = build_runner.files().out_dir_link(unit);
     let sbom_files = build_runner.sbom_output_files(unit)?;
     let sbom = if !sbom_files.is_empty() {
@@ -741,6 +797,30 @@ fn downgrade_lock_to_shared(lock: LockKey) -> Work {
     })
 }
 
+fn should_dedup_out_dir(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
+    build_runner.bcx.gctx.cli_unstable().shared_object_storage
+        // We don't deduplicate local units as they are more likely to change frequently
+        // leaving behind objects that will likely never be used again.
+        && !unit.is_local()
+        // We also do not deduplicate build script run outputs as we don't wipe the OUT_DIR
+        // so its possible a build script could edit a file from a previous run.
+        // If the filesystem does not support reflinks, that would poison the object storage
+        // by write to it through a hardlink.
+        && !unit.mode.is_run_custom_build()
+}
+
+#[tracing::instrument(skip_all)]
+fn deduplicate_out_dir(out_dir: &Path, shared_storage: &SharedStorage) -> Option<String> {
+    match shared_storage.insert_or_dedup_out_dir(out_dir) {
+        Ok(hash) => Some(hash),
+        Err(err) => {
+            // couldn't deduplicate, but we can continue the build
+            debug!(?out_dir, ?err, "failed to insert file into object storage");
+            None
+        }
+    }
+}
+
 /// Link the compiled target (often of form `foo-{metadata_hash}`) to the
 /// final target. This must happen during both "Fresh" and "Compile".
 fn link_targets(
@@ -770,8 +850,8 @@ fn link_targets(
 
     Ok(Work::new(move |state| {
         // If we're a "root crate", e.g., the target of this compilation, then we
-        // hard link our outputs out of the `deps` directory into the directory
-        // above. This means that `cargo build` will produce binaries in
+        // hard link selected outputs from the unit's `out` directory into the artifact
+        // directory. This means that `cargo build` will produce binaries in
         // `target/debug` which one probably expects.
         let mut destinations = vec![];
         for output in outputs.iter() {
@@ -1435,12 +1515,12 @@ fn build_base_args(
         codegen_backend,
         codegen_units,
         debuginfo,
-        debug_assertions,
         split_debuginfo,
+        debug_assertions,
         overflow_checks,
         rpath,
-        ref panic,
         incremental,
+        ref panic,
         strip,
         rustflags: profile_rustflags,
         trim_paths,
@@ -2592,16 +2672,16 @@ impl ManifestErrorContext {
             path: unit.pkg.manifest_path().to_owned(),
             spans: unit.pkg.manifest().document_rc(),
             contents: unit.pkg.manifest().contents().map(String::from),
-            requested_kinds: bcx.target_data.requested_kinds().to_owned(),
-            host_name: bcx.rustc().host,
             rename_table,
-            cwd: path_args(build_runner.bcx.ws, unit).1,
+            requested_kinds: bcx.target_data.requested_kinds().to_owned(),
             cfgs: bcx
                 .target_data
                 .requested_kinds()
                 .iter()
                 .map(|k| bcx.target_data.cfg(*k).to_owned())
                 .collect(),
+            host_name: bcx.rustc().host,
+            cwd: path_args(build_runner.bcx.ws, unit).1,
             term_width: bcx
                 .gctx
                 .shell()

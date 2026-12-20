@@ -188,6 +188,7 @@ mod rustup;
 mod sbom;
 mod script;
 mod search;
+mod shared_storage;
 mod shell_quoting;
 mod source_replacement;
 mod ssh;
@@ -210,9 +211,10 @@ mod yank;
 use crate::prelude::*;
 
 pub mod prelude {
+    pub use cargo_test_support::prelude::*;
+
     pub use crate::utils::ext::CargoCommandExt;
     pub use crate::utils::ext::CargoProjectExt;
-    pub use cargo_test_support::prelude::*;
 }
 
 #[cargo_test]

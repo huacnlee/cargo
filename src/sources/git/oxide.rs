@@ -1,18 +1,20 @@
 //! This module contains all code sporting `gitoxide` for operations on `git` repositories and it mirrors
 //! `utils` closely for now. One day it can be renamed into `utils` once `git2` isn't required anymore.
 
-use crate::util::HumanBytes;
-use crate::util::network::http::HttpTimeout;
-use crate::util::{MetricsCounter, Progress, network};
-use crate::{CargoResult, GlobalContext};
-use cargo_util::paths;
-use gix::bstr::{BString, ByteSlice};
 use std::cell::RefCell;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
+
+use cargo_util::paths;
+use gix::bstr::{BString, ByteSlice};
 use tracing::debug;
+
+use crate::util::HumanBytes;
+use crate::util::network::http::HttpTimeout;
+use crate::util::{MetricsCounter, Progress, network};
+use crate::{CargoResult, GlobalContext};
 
 /// For the time being, `repo_path` makes it easy to instantiate a gitoxide repo just for fetching.
 /// In future this may change to be the gitoxide repository itself.
@@ -327,26 +329,6 @@ pub fn cargo_config_to_gitoxide_overrides(gctx: &GlobalContext) -> CargoResult<V
                 );
             }
         }
-    } else if cfg!(windows) {
-        // This text is copied from https://github.com/rust-lang/cargo/blob/39c13e67a5962466cc7253d41bc1099bbcb224c3/src/ops/registry.rs#L658-L674 .
-        // This is a temporary workaround for some bugs with libcurl and
-        // schannel and TLS 1.3.
-        //
-        // Our libcurl on Windows is usually built with schannel.
-        // On Windows 11 (or Windows Server 2022), libcurl recently (late
-        // 2022) gained support for TLS 1.3 with schannel, and it now defaults
-        // to 1.3. Unfortunately there have been some bugs with this.
-        // https://github.com/curl/curl/issues/9431 is the most recent. Once
-        // that has been fixed, and some time has passed where we can be more
-        // confident that the 1.3 support won't cause issues, this can be
-        // removed.
-        //
-        // Windows 10 is unaffected. libcurl does not support TLS 1.3 on
-        // Windows 10. (Windows 10 sorta had support, but it required enabling
-        // an advanced option in the registry which was buggy, and libcurl
-        // does runtime checks to prevent it.)
-        values.push(gitoxide::Http::SSL_VERSION_MIN.validated_assignment_fmt(&"default")?);
-        values.push(gitoxide::Http::SSL_VERSION_MAX.validated_assignment_fmt(&"tlsv1.2")?);
     }
     if let Some(debug) = http.debug {
         values.push(gitoxide::Http::VERBOSE.validated_assignment_fmt(&debug)?);
@@ -514,9 +496,10 @@ pub(crate) fn fetch_with_gitoxide(
 
 #[cfg(test)]
 mod tests {
-    use super::{CredentialError, amend_authentication_hints, has_shallow_lock_file};
     use gix::error::ErrorExt;
     use gix::protocol::transport::client::{AuthenticationRequired, Error};
+
+    use super::{CredentialError, amend_authentication_hints, has_shallow_lock_file};
 
     #[test]
     fn authentication_hints_preserve_causes_and_distinguish_network_errors() {

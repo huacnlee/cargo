@@ -7,10 +7,6 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process::Stdio;
 
-use crate::prelude::*;
-use crate::utils::cargo_exe;
-use crate::utils::cargo_process;
-use crate::utils::tools;
 use cargo::GlobalContext;
 use cargo::compiler::UserIntent;
 use cargo::ops::CompileOptions;
@@ -25,6 +21,11 @@ use cargo_test_support::{
 };
 use cargo_util::paths::dylib_path_envvar;
 use cargo_util_terminal::Shell;
+
+use crate::prelude::*;
+use crate::utils::cargo_exe;
+use crate::utils::cargo_process;
+use crate::utils::tools;
 
 #[cargo_test]
 fn cargo_compile_simple() {
@@ -229,11 +230,9 @@ fn cargo_compile_with_redundant_default_mode() {
         .file("src/foo.rs", &main_file(r#""i am foo""#, &[]))
         .build();
 
-    p.cargo("build --debug")
+    p.cargo("build --dev")
         .with_stderr_data(str![[r#"
-[ERROR] unexpected argument '--debug' found
-
-  tip: to enable the debug profile for `cargo build`, pass `--profile debug`
+[ERROR] unexpected argument '--dev' found
 
 Usage: cargo[EXE] build [OPTIONS]
 
@@ -2706,8 +2705,9 @@ fn recompile_space_in_name() {
 #[cfg(unix)]
 #[cargo_test]
 fn credentials_is_unreadable() {
-    use cargo_test_support::paths::home;
     use std::os::unix::prelude::*;
+
+    use cargo_test_support::paths::home;
     let p = project()
         .file("Cargo.toml", &basic_manifest("foo", "0.1.0"))
         .file("src/lib.rs", "")
@@ -3016,13 +3016,11 @@ fn example_bin_same_name() {
     p.cargo("build --examples").run();
 
     assert!(!p.bin("foo").is_file());
-    // We expect a file of the form bin/foo-{metadata_hash}
     assert!(p.bin("examples/foo").is_file());
 
     p.cargo("build --examples").run();
 
     assert!(!p.bin("foo").is_file());
-    // We expect a file of the form bin/foo-{metadata_hash}
     assert!(p.bin("examples/foo").is_file());
 }
 
@@ -6935,7 +6933,7 @@ fn should_not_include_direct_deps_paths_in_rustc_args() {
         .build();
 
     // Graph: foo -> my-direct-dep -> my-indirect-dep
-    // We want to make sure `-L .../my-indirect-dep` is passed but not `-L .../my-direct-dep`
+    // We want to make sure `-L` is passed for my-indirect-dep's output directory but not my-direct-dep's.
     p.cargo("-v build")
         .with_stderr_data(str![[r#"
 [LOCKING] 2 packages to highest compatible versions
@@ -7027,7 +7025,7 @@ fn should_include_deps_paths_of_lib_crate_type_with_proc_macro_true() {
 
     // Graph: foo -> my-direct-dep -> my-indirect-dep
     // Explicit `crate-type` wins over `proc-macro = true` when invoking rustc,
-    // so `my-direct-dep` is an ordinary rlib and `-L .../my-indirect-dep` is needed.
+    // so `my-direct-dep` is an ordinary rlib and `-L` is needed for my-indirect-dep's output directory.
     p.cargo("-v build")
         .with_stderr_data(str![[r#"
 [LOCKING] 2 packages to highest compatible versions

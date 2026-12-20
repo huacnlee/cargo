@@ -331,6 +331,113 @@ fn clones_of_one_remote_share_a_build_dir() {
 }
 
 #[cargo_test]
+fn gc_preserves_queued_units_in_another_worktree() {
+    use std::process::{Child, Command, Output, Stdio};
+
+    struct Build {
+        child: Option<Child>,
+        stdout: PathBuf,
+        stderr: PathBuf,
+    }
+
+    impl Build {
+        fn spawn(mut command: Command, name: &str) -> Self {
+            let stdout = paths::root().join(format!("{name}.stdout"));
+            let stderr = paths::root().join(format!("{name}.stderr"));
+            command
+                .stdout(Stdio::from(fs::File::create(&stdout).unwrap()))
+                .stderr(Stdio::from(fs::File::create(&stderr).unwrap()));
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                command.process_group(0);
+            }
+            Self {
+                child: Some(command.spawn().unwrap()),
+                stdout,
+                stderr,
+            }
+        }
+
+        fn wait(mut self) -> Output {
+            let status =
+                cargo_test_support::retry(600, || self.child.as_mut().unwrap().try_wait().unwrap());
+            self.child.take();
+            Output {
+                status,
+                stdout: fs::read(&self.stdout).unwrap(),
+                stderr: fs::read(&self.stderr).unwrap(),
+            }
+        }
+    }
+
+    impl Drop for Build {
+        fn drop(&mut self) {
+            if let Some(child) = &mut self.child {
+                #[cfg(unix)]
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    let (p, wt) = repo_with_worktree("fn main() { println!(\"{}\", bar::bar()); }");
+    let script = r#"
+        fn main() {
+            if let Some(dir) = std::env::var_os("BARRIER_DIR") {
+                let dir = std::path::PathBuf::from(dir);
+                std::fs::write(dir.join("ready"), "").unwrap();
+                let start = std::time::Instant::now();
+                while !dir.join("release").exists() {
+                    assert!(start.elapsed().as_secs() < 60, "barrier timed out");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+    "#;
+    fs::write(p.root().join("bar/build.rs"), script).unwrap();
+    fs::write(wt.join("bar/build.rs"), script).unwrap();
+    fs::write(wt.join("bar/src/lib.rs"), "pub fn bar() -> u32 { 2 }").unwrap();
+    let barrier = paths::root().join("barrier");
+    fs::create_dir(&barrier).unwrap();
+
+    let mut first = Build::spawn(
+        fork_cargo(&p, "build -j1")
+            .env("BARRIER_DIR", &barrier)
+            .build_command(),
+        "first",
+    );
+    cargo_test_support::retry(600, || {
+        assert!(
+            first.child.as_mut().unwrap().try_wait().unwrap().is_none(),
+            "build exited before barrier"
+        );
+        barrier.join("ready").exists().then_some(())
+    });
+
+    // All units are prepared, but foo's dirty job has released its unit lock
+    // while it waits for bar's build script. Collect from the other worktree.
+    let second = Build::spawn(
+        fork_cargo(&p, "build -p bar")
+            .cwd(&wt)
+            .env("CARGO_BUILD_GC_FREQUENCY", "always")
+            .env("CARGO_BUILD_GC_MAX_UNUSED", "0 seconds")
+            .env("CARGO_BUILD_GC_MAX_SIZE", "0")
+            .build_command(),
+        "second",
+    );
+    let second = second.wait();
+    fs::write(barrier.join("release"), "").unwrap();
+    let first = first.wait();
+    cargo_test_support::execs().run_output(&second);
+    cargo_test_support::execs().run_output(&first);
+    assert!(p.bin("foo").is_file());
+}
+
+#[cargo_test]
 fn worktrees_share_workspace_units() {
     let (p, wt) = repo_with_worktree("fn main() { println!(\"{}\", bar::bar()); }");
     fork_cargo(&p, "build")
@@ -406,6 +513,348 @@ fn worktrees_share_workspace_units() {
 
 "#]])
         .run();
+}
+
+/// Writes `file` in both checkouts.
+fn write_both(p: &Project, wt: &std::path::Path, file: &str, contents: &str) {
+    fs::write(p.root().join(file), contents).unwrap();
+    fs::write(wt.join(file), contents).unwrap();
+}
+
+#[cargo_test]
+fn worktrees_share_path_independent_build_scripts() {
+    let (p, wt) = repo_with_worktree("fn main() { println!(\"{}\", bar::DATA); }");
+    // Watches a file outside its package by absolute path, as scripts
+    // joining `CARGO_MANIFEST_DIR` do.
+    let script = r#"
+        fn main() {
+            let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+            let data = std::path::Path::new(&dir).join("../data.txt");
+            println!("cargo:rerun-if-changed={}", data.display());
+            let data = std::fs::read_to_string(&data).unwrap();
+            println!("cargo:rustc-env=DATA={}", data.trim());
+        }
+    "#;
+    write_both(&p, &wt, "bar/build.rs", script);
+    write_both(
+        &p,
+        &wt,
+        "bar/src/lib.rs",
+        "pub const DATA: &str = env!(\"DATA\");",
+    );
+    write_both(&p, &wt, "data.txt", "1");
+    fork_cargo(&p, "build")
+        .with_stderr_data(str![[r#"
+[COMPILING] bar v0.5.0 ([ROOT]/foo/bar)
+[COMPILING] foo v0.1.0 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+        .run();
+
+    // Same files: the other worktree reuses the run, bar and foo.
+    fork_cargo(&p, "run")
+        .cwd(&wt)
+        .with_stdout_data("1\n")
+        .with_stderr_data(str![[r#"
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+[RUNNING] `target/debug/foo[EXE]`
+
+"#]])
+        .run();
+
+    // Collecting from one worktree keeps what the other uses.
+    fork_cargo(&p, "build")
+        .cwd(&wt)
+        .env("CARGO_BUILD_GC_FREQUENCY", "always")
+        .env("CARGO_BUILD_GC_MAX_UNUSED", "0 seconds")
+        .env("CARGO_BUILD_GC_MAX_SIZE", "0")
+        .run();
+    fork_cargo(&p, "build")
+        .with_stderr_data(str![[r#"
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+        .run();
+
+    // A watched file that differs gets units of its own: neither worktree
+    // rebuilds the other's.
+    fs::write(wt.join("data.txt"), "2").unwrap();
+    fork_cargo(&p, "run")
+        .cwd(&wt)
+        .with_stdout_data("2\n")
+        .with_stderr_data(str![[r#"
+[COMPILING] bar v0.5.0 ([ROOT]/wt/bar)
+[COMPILING] foo v0.1.0 ([ROOT]/wt)
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+[RUNNING] `target/debug/foo[EXE]`
+
+"#]])
+        .run();
+    fork_cargo(&p, "run")
+        .with_stdout_data("1\n")
+        .with_stderr_data(NOTHING_TO_COMPILE)
+        .run();
+    fork_cargo(&p, "run")
+        .cwd(&wt)
+        .with_stdout_data("2\n")
+        .with_stderr_data(NOTHING_TO_COMPILE)
+        .run();
+
+    // The same files again: the same units again.
+    fs::write(wt.join("data.txt"), "1").unwrap();
+    fork_cargo(&p, "run")
+        .cwd(&wt)
+        .with_stdout_data("1\n")
+        .with_stderr_data(NOTHING_TO_COMPILE)
+        .run();
+}
+
+#[cargo_test]
+fn worktrees_keep_build_scripts_naming_the_checkout() {
+    let (p, wt) = repo_with_worktree("fn main() { println!(\"{}\", bar::ROOT); }");
+    let script = r#"
+        fn main() {
+            println!("cargo:rerun-if-changed=build.rs");
+            let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+            println!("cargo:rustc-env=ROOT={dir}");
+        }
+    "#;
+    write_both(&p, &wt, "bar/build.rs", script);
+    write_both(
+        &p,
+        &wt,
+        "bar/src/lib.rs",
+        "pub const ROOT: &str = env!(\"ROOT\");",
+    );
+    fork_cargo(&p, "run")
+        .with_stdout_data("[ROOT]/foo/bar\n")
+        .run();
+    fork_cargo(&p, "run")
+        .with_stdout_data("[ROOT]/foo/bar\n")
+        .with_stderr_data(NOTHING_TO_COMPILE)
+        .run();
+
+    fork_cargo(&p, "run")
+        .cwd(&wt)
+        .with_stdout_data("[ROOT]/wt/bar\n")
+        .with_stderr_data(str![[r#"
+[COMPILING] bar v0.5.0 ([ROOT]/wt/bar)
+[COMPILING] foo v0.1.0 ([ROOT]/wt)
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+[RUNNING] `target/debug/foo[EXE]`
+
+"#]])
+        .run();
+    fork_cargo(&p, "build")
+        .cwd(&wt)
+        .env("CARGO_BUILD_GC_FREQUENCY", "always")
+        .run();
+    fork_cargo(&p, "run")
+        .with_stdout_data("[ROOT]/foo/bar\n")
+        .with_stderr_data(str![[r#"
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+[RUNNING] `target/debug/foo[EXE]`
+
+"#]])
+        .run();
+
+    // Once the script stops naming it, the worktrees share the crate again.
+    let script = r#"
+        fn main() {
+            println!("cargo:rerun-if-changed=build.rs");
+            println!("cargo:rustc-env=ROOT=none");
+        }
+    "#;
+    write_both(&p, &wt, "bar/build.rs", script);
+    fork_cargo(&p, "run").with_stdout_data("none\n").run();
+    fork_cargo(&p, "run")
+        .cwd(&wt)
+        .with_stdout_data("none\n")
+        .with_stderr_data(NOTHING_TO_COMPILE)
+        .run();
+}
+
+/// An environment variable a script watches may differ between worktrees too.
+#[cargo_test]
+fn worktrees_with_other_variables_keep_their_build_scripts() {
+    let (p, wt) = repo_with_worktree("fn main() { println!(\"{}\", bar::V); }");
+    let script = r#"
+        fn main() {
+            println!("cargo:rerun-if-env-changed=BAR_V");
+            println!("cargo:rustc-env=V={}", std::env::var("BAR_V").unwrap());
+        }
+    "#;
+    write_both(&p, &wt, "bar/build.rs", script);
+    write_both(
+        &p,
+        &wt,
+        "bar/src/lib.rs",
+        "pub const V: &str = env!(\"V\");",
+    );
+    let run = |dir: &std::path::Path, v: &str| {
+        let mut run = fork_cargo(&p, "run");
+        run.cwd(dir)
+            .env("BAR_V", v)
+            .with_stdout_data(format!("{v}\n"));
+        run
+    };
+    run(&p.root(), "1").run();
+    run(&wt, "2").run();
+    run(&p.root(), "1")
+        .with_stderr_data(NOTHING_TO_COMPILE)
+        .run();
+    run(&wt, "2").with_stderr_data(NOTHING_TO_COMPILE).run();
+    run(&wt, "1").with_stderr_data(NOTHING_TO_COMPILE).run();
+}
+
+/// The output of a `cargo run` that compiles nothing.
+const NOTHING_TO_COMPILE: &str = "\
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+[RUNNING] `target/debug/foo[EXE]`
+";
+
+/// Cargo runs a script that watches a missing file on every build, so its
+/// output must not reach another worktree.
+#[cargo_test]
+fn worktrees_do_not_share_build_scripts_watching_a_missing_file() {
+    let (p, wt) = repo_with_worktree("fn main() { println!(\"{}\", bar::V); }");
+    let script = r#"
+        fn main() {
+            println!("cargo:rerun-if-changed=../missing.txt");
+            let v = std::fs::read_to_string("../v.txt").unwrap();
+            println!("cargo:rustc-env=V={}", v.trim());
+        }
+    "#;
+    write_both(&p, &wt, "bar/build.rs", script);
+    write_both(
+        &p,
+        &wt,
+        "bar/src/lib.rs",
+        "pub const V: &str = env!(\"V\");",
+    );
+    fs::write(p.root().join("v.txt"), "main").unwrap();
+    fs::write(wt.join("v.txt"), "wt").unwrap();
+    fork_cargo(&p, "run").with_stdout_data("main\n").run();
+    fork_cargo(&p, "run").with_stdout_data("main\n").run();
+    fork_cargo(&p, "run")
+        .cwd(&wt)
+        .with_stdout_data("wt\n")
+        .run();
+    fork_cargo(&p, "run").with_stdout_data("main\n").run();
+}
+
+/// What a script learns from Git is about its checkout, though in a linked
+/// worktree the files it watches are outside of it.
+#[cargo_test]
+fn worktrees_do_not_share_build_scripts_watching_git() {
+    let (p, wt) = repo_with_worktree("fn main() { println!(\"{}\", bar::HEAD); }");
+    let script = r#"
+        fn main() {
+            let git = std::path::PathBuf::from(std::fs::read_to_string("../git-dir.txt").unwrap());
+            println!("cargo:rerun-if-changed={}", git.join("HEAD").display());
+            let head = std::fs::read_to_string(git.join("HEAD")).unwrap();
+            println!("cargo:rustc-env=HEAD={}", head.trim());
+        }
+    "#;
+    write_both(&p, &wt, "bar/build.rs", script);
+    write_both(
+        &p,
+        &wt,
+        "bar/src/lib.rs",
+        "pub const HEAD: &str = env!(\"HEAD\");",
+    );
+    let wt2 = paths::root().join("wt2");
+    let repo = git2::Repository::open(p.root()).unwrap();
+    repo.worktree("wt2", &wt2, Some(&git2::WorktreeAddOptions::new()))
+        .unwrap();
+    for file in ["bar/build.rs", "bar/src/lib.rs"] {
+        fs::copy(p.root().join(file), wt2.join(file)).unwrap();
+    }
+    for dir in [&wt, &wt2] {
+        let git_dir = git2::Repository::open(dir).unwrap().path().to_owned();
+        fs::write(dir.join("git-dir.txt"), git_dir.to_str().unwrap()).unwrap();
+    }
+    for (dir, head) in [(&wt, "wt"), (&wt2, "wt2"), (&wt, "wt")] {
+        fork_cargo(&p, "run")
+            .cwd(dir)
+            .with_stdout_data(format!("ref: refs/heads/{head}\n"))
+            .run();
+    }
+}
+
+/// `build.rs` itself compiled with the checkout's path.
+#[cargo_test]
+fn worktrees_keep_build_scripts_compiled_with_the_checkout() {
+    let (p, wt) = repo_with_worktree("fn main() { println!(\"{}\", bar::DATA); }");
+    let script = r#"
+        fn main() {
+            let data = concat!(env!("CARGO_MANIFEST_DIR"), "/data.txt");
+            println!("cargo:rerun-if-changed={data}");
+            println!("cargo:rustc-env=DATA={}", std::fs::read_to_string(data).unwrap());
+        }
+    "#;
+    write_both(&p, &wt, "bar/build.rs", script);
+    write_both(&p, &wt, "bar/data.txt", "1");
+    write_both(
+        &p,
+        &wt,
+        "bar/src/lib.rs",
+        "pub const DATA: &str = env!(\"DATA\");",
+    );
+    fork_cargo(&p, "build").run();
+    fork_cargo(&p, "build").cwd(&wt).run();
+    for dir in [&p.root(), &wt] {
+        fork_cargo(&p, "run")
+            .cwd(dir)
+            .with_stdout_data("1\n")
+            .with_stderr_data(NOTHING_TO_COMPILE)
+            .run();
+    }
+}
+
+/// Generated code often holds paths as string literals, with `\` escaped or
+/// written as `/`.
+#[cargo_test]
+fn worktrees_do_not_share_generated_code_naming_the_checkout() {
+    let (p, wt) = repo_with_worktree("fn main() { println!(\"{}\", bar::DATA); }");
+    let script = r##"
+        fn main() {
+            println!("cargo:rerun-if-changed=build.rs");
+            let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+            let data = std::path::Path::new(&dir).join("data.txt");
+            let data = if cfg!(feature = "slashes") {
+                format!("{:?}", data.to_str().unwrap().replace('\\', "/"))
+            } else {
+                format!("{data:?}")
+            };
+            let out = std::env::var("OUT_DIR").unwrap();
+            std::fs::write(
+                std::path::Path::new(&out).join("gen.rs"),
+                format!("pub const DATA: &str = include_str!({data});"),
+            )
+            .unwrap();
+        }
+    "##;
+    let manifest = format!("{}\n[features]\nslashes = []\n", basic_lib_manifest("bar"));
+    write_both(&p, &wt, "bar/Cargo.toml", &manifest);
+    write_both(&p, &wt, "bar/build.rs", script);
+    write_both(
+        &p,
+        &wt,
+        "bar/src/lib.rs",
+        "include!(concat!(env!(\"OUT_DIR\"), \"/gen.rs\"));",
+    );
+    fs::write(p.root().join("bar/data.txt"), "main").unwrap();
+    fs::write(wt.join("bar/data.txt"), "main").unwrap();
+    for args in ["run", "run --features bar/slashes"] {
+        fork_cargo(&p, args).with_stdout_data("main\n").run();
+        fork_cargo(&p, args)
+            .cwd(&wt)
+            .with_stderr_contains("[COMPILING] bar v0.5.0 ([ROOT]/wt/bar)")
+            .with_stdout_data("main\n")
+            .run();
+    }
 }
 
 #[cargo_test]

@@ -79,6 +79,7 @@ Each new feature described below should explain how to use it.
     * [sbom](#sbom) --- Generates SBOM pre-cursor files for compiled artifacts
     * [feature-unification](#feature-unification) --- Enable new feature unification modes in workspaces
     * [lockfile-publish-time](#lockfile-publish-time) --- Limit resolver to packages older than the specified time
+    * [version-availability](#version-availability) --- Consider availability during version selection.
 * Output behavior
     * [artifact-dir](#artifact-dir) --- Adds a directory where artifacts are copied to.
     * [Different binary name](#different-binary-name) --- Assign a name to the built binary that is separate from the crate name.
@@ -100,7 +101,7 @@ Each new feature described below should explain how to use it.
     * [fine-grain-locking](#fine-grain-locking) --- Use fine grain locking instead of locking the entire build cache
     * [json-target-spec](#json-target-spec) --- Allows the use of `.json` custom target specs.
     * [hint-msrv](#hint-msrv) --- Allows Cargo to set `-Zhint-msrv`
-    * [mem-stats](#mem-stats) --- Reports peak memory usage per build unit in `--timings`.
+    * [shared-object-storage](#shared-object-storage) --- Deduplicates build artifacts between workspaces
 * rustdoc
     * [rustdoc-map](#rustdoc-map) --- Provides mappings for documentation to link to external sites like [docs.rs](https://docs.rs/).
     * [scrape-examples](#scrape-examples) --- Shows examples within documentation.
@@ -161,6 +162,51 @@ The list of features passed to cargo's `-Zallow-features` is also passed
 to any Rust tools that cargo ends up calling (like `rustc` or
 `rustdoc`). Thus, if you run `cargo -Zallow-features=`, no unstable
 Cargo _or_ Rust features can be used.
+
+## version-availability
+
+* Tracking Issue: [#17821](https://github.com/rust-lang/cargo/issues/17821)
+* RFC: [#4016](https://rust-lang.github.io/rfcs/4016-registry-crate-unavailability.html)
+
+The `-Z version-availability` flag considers the `availability` field for index entries.
+Any value for this field besides `available` or unset will be treated as unavailable.
+Unavailable versions are skipped during resolution. Resolution fails if no available
+version satisfies the requirement, or an unavailable version is pinned in a `Cargo.lock`.
+
+### Added to Registry Index
+
+#### Unavailable versions
+
+A registry may withhold a package version by setting the `availability` field
+in its index entry to a value besides `available` and also setting `"yanked": true`,
+so that tools unaware of `availability` avoid the version. Yanking a package directly
+does not change the value of `availability`.
+
+An unavailable package version's `.crate` file is not served. The endpoint should
+respond 404 and serve a body explaining the status and linking to a webpage about
+the crate's status and/or registry policies. The body should not not name an 
+alternative  download location.
+
+When a period of unavailability ends, the registry restores the author's requested
+yank state. A yank or unyank requested while the package version is unavailable
+is recorded and takes effect on release.
+
+The value of `pubtime` is not impacted by changes to the `availability` field.
+
+### Added to Dependency Resolution
+
+#### Unavailable versions
+
+Unavailable versions are those that a registry has marked as
+not accessible for usage. When the resolver is building the graph, it will
+ignore all unavailable versions, including those that already exist
+in the `Cargo.lock` file, and report an error if no other
+version satisfies the requirement.
+
+### Edit to Index Format / JSON Schema
+
+The JSON objects should not be modified after they are added, except for the
+`yanked` and `availability` fields, whose value may change at any time.
 
 ## no-index-update
 * Original Issue: [#3479](https://github.com/rust-lang/cargo/issues/3479)
@@ -1496,6 +1542,7 @@ Valid operations are the following:
 * `shallow-index` - perform a shallow clone of the index.
 * `shallow-deps` - perform a shallow clone of git dependencies.
 * `checkout` - check out git dependencies with the `git` CLI
+* `resolve-ref` - resolve git references (branches, tags, revs) with the `git` CLI
 
 **Details on shallow clones**
 
@@ -1920,19 +1967,6 @@ HTML/JSON output.
 cargo +nightly -Zsection-timings build --timings
 ```
 
-## mem-stats
-
-Adds a "Peak memory usage per unit" table to the `cargo build --timings` report,
-showing the peak resident set size of each build unit's process (`rustc`,
-`rustdoc`, and build scripts).
-
-```console
-cargo +nightly -Zmem-stats build --timings
-```
-
-Peak memory is measured on Unix (`wait4`'s `ru_maxrss`) and Windows
-(`GetProcessMemoryInfo`); the table is omitted on other platforms.
-
 ## Build analysis
 
 * Original Issue: [rust-lang/rust-project-goals#332](https://github.com/rust-lang/rust-project-goals/pull/332)
@@ -2029,6 +2063,24 @@ option:
 [unstable]
 hint-msrv = true
 ```
+
+## shared-object-storage
+* Tracking Issue: [rust-lang/cargo#17453](https://github.com/rust-lang/cargo/issues/17453)
+
+Enables Cargo to automatically deduplicate files across build units and workspaces by hardlink/[reflinking](https://btrfs.readthedocs.io/en/latest/Reflink.html)
+against a shared content addressable object storage located in `~/.cargo/storage`.
+
+You can set this via your global `~/.cargo/config.toml`, and nightly Cargo will
+automatically use it, while stable Cargo will silently ignore the unstable
+option:
+
+```toml
+[unstable]
+shared-object-storage = true
+```
+
+Note that some configuration options can improve or degrade the storage reduction rate.
+A notable example of this [`profile.trim-paths`](profiles.md#trim-paths) which helps by reducing the number of absolute paths in compiler outputs making more deduplication possible.
 
 ## builtin-dependencies
 * Tracking Issue: [rust-lang/cargo#16960](https://github.com/rust-lang/cargo/issues/16960)
@@ -2457,3 +2509,8 @@ See <https://github.com/rust-lang/cargo/pull/17333> for the reason for its remov
 The `trim-paths` profile option was stabilized in Rust 1.101.
 See the [`trim-paths` profile setting](profiles.md#trim-paths)
 for more information.
+
+## mem-stats
+
+Reporting peak memory usage in `--timings` HTML output was stabilized in Rust 1.103.
+See [the timings doc](timings.md#reading-the-graphs) for more information.

@@ -1,8 +1,9 @@
 //! Tests for named profiles.
 
-use crate::prelude::*;
 use cargo_test_support::registry::Package;
 use cargo_test_support::{basic_lib_manifest, project, str};
+
+use crate::prelude::*;
 
 #[cargo_test]
 fn inherits_on_release() {
@@ -792,6 +793,18 @@ fn debug_inherits_dev() {
         .file("src/lib.rs", "")
         .build();
     p.cargo("check --profile=debug -v")
+        .with_stderr_data(str![[r#"
+[CHECKING] foo v0.1.0 ([ROOT]/foo)
+[RUNNING] `rustc --crate-name foo [..]`
+[FINISHED] `debug` profile [optimized + full debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+        .with_stderr_does_not_contain("[..] -C debuginfo=0[..]")
+        .with_stderr_does_not_contain("[..] -C opt-level=0[..]")
+        .with_stderr_contains("[..] -C opt-level=3[..]")
+        .run();
+    p.cargo("clean").run();
+    p.cargo("check --debug -v")
         .with_stderr_data(str![[r#"
 [CHECKING] foo v0.1.0 ([ROOT]/foo)
 [RUNNING] `rustc --crate-name foo [..]`

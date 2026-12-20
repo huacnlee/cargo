@@ -43,17 +43,19 @@
 #![allow(clippy::print_stderr)]
 #![allow(clippy::print_stdout)]
 
+use std::{fmt::Display, io};
+
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use std::{fmt::Display, io};
 
 mod error;
 mod secret;
 mod stdio;
 
+use stdio::stdin_stdout_to_console;
+
 pub use error::Error;
 pub use secret::Secret;
-use stdio::stdin_stdout_to_console;
 
 /// Message sent by the credential helper on startup
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -381,13 +383,13 @@ mod tests {
     fn credential_request() {
         let get_oweners = CredentialRequest {
             v: PROTOCOL_VERSION_1,
-            args: vec![],
             registry: RegistryInfo {
                 index_url: "url",
                 name: None,
                 headers: vec![],
             },
             action: Action::Get(Operation::Owners { name: "pkg" }),
+            args: vec![],
         };
 
         let json = serde_json::to_string(&get_oweners).unwrap();
@@ -405,13 +407,13 @@ mod tests {
     fn credential_request_logout() {
         let unknown = CredentialRequest {
             v: PROTOCOL_VERSION_1,
-            args: vec![],
             registry: RegistryInfo {
                 index_url: "url",
                 name: None,
                 headers: vec![],
             },
             action: Action::Logout,
+            args: vec![],
         };
 
         let cr: CredentialRequest<'_> = serde_json::from_str(
@@ -425,13 +427,13 @@ mod tests {
     fn credential_request_unknown() {
         let unknown = CredentialRequest {
             v: PROTOCOL_VERSION_1,
-            args: vec![],
             registry: RegistryInfo {
                 index_url: "",
                 name: None,
                 headers: vec![],
             },
             action: Action::Unknown,
+            args: vec![],
         };
 
         let cr: CredentialRequest<'_> = serde_json::from_str(

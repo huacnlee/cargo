@@ -158,7 +158,7 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
     }
 
     pub fn lock_exclusive(&self, lock: &LockKey) -> CargoResult<()> {
-        self.lock_manager.lock(lock)
+        self.lock_manager.lock(lock, &|what| self.blocking(what))
     }
 
     pub fn lock_or_reuse(
@@ -166,7 +166,14 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
         lock: &LockKey,
         built_elsewhere: &dyn Fn() -> bool,
     ) -> CargoResult<bool> {
-        self.lock_manager.lock_or_reuse(lock, built_elsewhere)
+        self.lock_manager
+            .lock_or_reuse(lock, built_elsewhere, &|what| self.blocking(what))
+    }
+
+    /// Shows that this job waits for another Cargo, so that a wait is not
+    /// mistaken for compiling.
+    fn blocking(&self, what: String) {
+        self.messages.push(Message::Blocking(what));
     }
 
     pub fn downgrade_to_shared(&self, lock: &LockKey) -> CargoResult<()> {

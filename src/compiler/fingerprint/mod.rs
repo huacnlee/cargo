@@ -382,6 +382,7 @@ mod dirty_reason;
 mod rustdoc;
 
 use cargo_util::collections::HashSet;
+use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::env;
 use std::ffi::OsString;
@@ -422,6 +423,7 @@ use crate::util::interning::InternedString;
 use crate::util::log_message::LogMessage;
 use crate::util::{StableHasher, internal, path_args};
 use crate::workspace::Package;
+use crate::workspace::manifest::ManifestMetadata;
 use crate::{CARGO_ENV, GlobalContext};
 
 pub use self::dep_info::Checksum;
@@ -970,35 +972,14 @@ impl LocalFingerprint {
                 if let Some(shared_files) = shared_files {
                     info.files.retain(|file, _| !shared_files.contains(file));
                 }
-                for (key, previous) in info.env.iter() {
-                    if let Some(value) = pkg.manifest().metadata().env_var(key.as_str()) {
-                        if Some(value.as_ref()) == previous.as_deref() {
-                            continue;
-                        }
-                    }
-
-                    let current = if key == CARGO_ENV {
-                        Some(cargo_exe.to_str().ok_or_else(|| {
-                            format_err!(
-                                "cargo exe path {} must be valid UTF-8",
-                                cargo_exe.display()
-                            )
-                        })?)
-                    } else {
-                        if let Some(value) = gctx.env_config()?.get(key) {
-                            value.to_str()
-                        } else {
-                            gctx.get_env(key).ok()
-                        }
-                    };
-                    if current == previous.as_deref() {
-                        continue;
-                    }
-                    return Ok(Some(StaleItem::ChangedEnv {
-                        var: key.clone(),
-                        previous: previous.clone(),
-                        current: current.map(Into::into),
-                    }));
+                if let Some(item) = find_changed_env(
+                    &info.env,
+                    pkg.manifest().metadata(),
+                    cargo_exe,
+                    gctx.env_config()?,
+                    |key| gctx.get_env(key).ok().map(Cow::Borrowed),
+                )? {
+                    return Ok(Some(item));
                 }
                 match fingerprint {
                     FingerprintMethod::Content => Ok(find_stale_file(
@@ -2007,6 +1988,42 @@ fn local_fingerprints_deps(
     local
 }
 
+/// Finds a variable rustc read, as recorded in the dep-info's `env`, whose
+/// value is another one now.
+fn find_changed_env<'a>(
+    env: &[(String, Option<String>)],
+    metadata: &ManifestMetadata,
+    cargo_exe: &Path,
+    env_config: &HashMap<String, OsString>,
+    get_env: impl Fn(&str) -> Option<Cow<'a, str>>,
+) -> CargoResult<Option<StaleItem>> {
+    for (key, previous) in env {
+        if let Some(value) = metadata.env_var(key.as_str()) {
+            if Some(value.as_ref()) == previous.as_deref() {
+                continue;
+            }
+        }
+
+        let current = if key == CARGO_ENV {
+            Some(Cow::Borrowed(cargo_exe.to_str().ok_or_else(|| {
+                format_err!("cargo exe path {} must be valid UTF-8", cargo_exe.display())
+            })?))
+        } else if let Some(value) = env_config.get(key) {
+            value.to_str().map(Cow::Borrowed)
+        } else {
+            get_env(key)
+        };
+        if current.as_deref() != previous.as_deref() {
+            return Ok(Some(StaleItem::ChangedEnv {
+                var: key.clone(),
+                previous: previous.clone(),
+                current: current.map(Cow::into_owned),
+            }));
+        }
+    }
+    Ok(None)
+}
+
 /// Clears the fingerprint of `unit` as [`prepare_target`] does without
 /// fine-grained locking. Call it only with the unit's exclusive lock held,
 /// right before building it.
@@ -2032,6 +2049,20 @@ pub fn built_elsewhere(
     let loc = build_runner.files().fingerprint_file_path(unit, "");
     let fingerprint = Arc::clone(build_runner.fingerprints.get(unit)?);
     let shared_workspace = build_runner.shared_units.as_ref().and_then(|s| {
+        let gctx = build_runner.bcx.gctx;
+        let cargo_exe = gctx.cargo_exe().ok()?.to_path_buf();
+        let env_config = Arc::clone(gctx.env_config().ok()?);
+        // An overridden build script has no outputs, nor a timestamp.
+        let dep_timestamps = build_runner
+            .unit_deps(unit)
+            .iter()
+            .filter(|dep| !dep.unit.target.is_bin() || dep.unit.artifact.is_true())
+            .filter(|dep| {
+                let dep = build_runner.fingerprints.get(&dep.unit);
+                dep.is_some_and(|dep| !dep.outputs.is_empty())
+            })
+            .map(|dep| build_runner.files().timestamp_file(&dep.unit))
+            .collect::<Vec<_>>();
         s.content(unit).map(|content| {
             (
                 build_runner.files().build_unit_dir(unit),
@@ -2041,12 +2072,29 @@ pub fn built_elsewhere(
                 unit.pkg.root().to_path_buf(),
                 build_root(build_runner, unit),
                 build_runner.bcx.ws.root().to_path_buf(),
+                unit.pkg.manifest().metadata().clone(),
+                cargo_exe,
+                env_config,
+                build_runner.files().timestamp_file(unit),
+                dep_timestamps,
             )
         })
     });
     Some(move || {
-        if let Some((unit_dir, checkout, own_files, dep_info, pkg_root, build_root, ws_root)) =
-            &shared_workspace
+        if let Some((
+            unit_dir,
+            checkout,
+            own_files,
+            dep_info,
+            pkg_root,
+            build_root,
+            ws_root,
+            metadata,
+            cargo_exe,
+            env_config,
+            timestamp,
+            dep_timestamps,
+        )) = &shared_workspace
         {
             if !crate::compiler::shared_units::SharedUnits::marker_reusable(unit_dir, checkout) {
                 return false;
@@ -2054,9 +2102,30 @@ pub fn built_elsewhere(
             // Only reuse when every file rustc read is covered by the content
             // hash; files outside `own_files` (e.g. `include_str!("../../...")`)
             // can differ between concurrent worktrees.
-            match parse_dep_info(pkg_root, build_root, ws_root, dep_info) {
-                Ok(Some(info)) if info.files.keys().all(|f| own_files.contains(f)) => {}
+            let info = match parse_dep_info(pkg_root, build_root, ws_root, dep_info) {
+                Ok(Some(info)) if info.files.keys().all(|f| own_files.contains(f)) => info,
                 _ => return false,
+            };
+            // The fingerprint does not cover the variables rustc read
+            // (`env!`), so compare them as `find_stale_item` does.
+            #[allow(clippy::disallowed_methods)]
+            let get_env = |key: &str| env::var(key).ok().map(Cow::Owned);
+            if !matches!(
+                find_changed_env(&info.env, metadata, cargo_exe, env_config, get_env),
+                Ok(None)
+            ) {
+                return false;
+            }
+            // Nor does it tell that a dependency was built again since, for
+            // another value of such a variable.
+            let Ok(built) = paths::mtime(timestamp) else {
+                return false;
+            };
+            if !dep_timestamps
+                .iter()
+                .all(|dep| paths::mtime(dep).is_ok_and(|dep| dep <= built))
+            {
+                return false;
             }
         }
         // Dependencies feed this fingerprint, so it is only final now.

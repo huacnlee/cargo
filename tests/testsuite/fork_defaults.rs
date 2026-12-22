@@ -1179,3 +1179,67 @@ fn parallel_builds_of_shared_workspace_units_do_not_deadlock() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+/// Two worktrees build the same crate at the same time with other values of a
+/// variable it reads with `option_env!`. Neither may take the other's build of
+/// the crate, nor of the binary that links it.
+#[cfg(unix)]
+#[cargo_test]
+fn parallel_builds_with_other_variables_do_not_share_units() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let p = git::new("ws", |p| {
+        p.file(
+            "Cargo.toml",
+            r#"
+            [workspace]
+            members = ["a", "app"]
+            resolver = "2"
+            "#,
+        )
+        .file("a/Cargo.toml", &basic_lib_manifest("a"))
+        .file(
+            "a/src/lib.rs",
+            "pub fn a() -> &'static str { option_env!(\"FORK_TEST_VAR\").unwrap_or(\"unset\") }\n",
+        )
+        .file(
+            "app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2015\"\n[dependencies]\na = { path = \"../a\" }\n",
+        )
+        .file(
+            "app/src/main.rs",
+            "extern crate a;\nfn main() { println!(\"{}\", a::a()); }\n",
+        )
+    });
+    let repo = git2::Repository::open(p.root()).unwrap();
+    let wt = paths::root().join("ws-wt");
+    repo.worktree("ws-wt", &wt, Some(&git2::WorktreeAddOptions::new()))
+        .unwrap();
+
+    // Both Cargos plan `a` as dirty before either has built it.
+    let wrapper = paths::root().join("slow-rustc.sh");
+    fs::write(
+        &wrapper,
+        "#!/bin/sh\ncase \"$*\" in *\"--crate-name a \"*) sleep 2 ;; esac\nexec \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let builds = [(p.root(), "one"), (wt, "two")].map(|(dir, value)| {
+        let child = fork_cargo(&p, "build -p app -j1")
+            .build_command()
+            .current_dir(&dir)
+            .env("RUSTC_WRAPPER", &wrapper)
+            .env("FORK_TEST_VAR", value)
+            .spawn()
+            .unwrap();
+        (dir, value, child)
+    });
+    for (dir, value, mut child) in builds {
+        assert!(child.wait().unwrap().success());
+        let output = std::process::Command::new(dir.join("target/debug/app"))
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), value);
+    }
+}

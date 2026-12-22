@@ -113,11 +113,12 @@ fn names_checkout_path(key: &str) -> bool {
     ) || key.starts_with("CARGO_BIN_EXE_")
 }
 
-/// The profile's directory of `--out-dir` symlinks (see
+/// The profile's directory of `--out-dir` links (see
 /// `CompilationFiles::out_dir_link`).
 pub const OUT_LINKS_DIR: &str = ".out";
 
-/// Points the `--out-dir` symlink `link` at `dir`, replacing it atomically.
+/// Points the `--out-dir` link `link` at `dir` (a symlink on Unix, or a
+/// directory junction on Windows), replacing it in place.
 pub fn point_out_dir(link: &Path, dir: &Path) -> CargoResult<()> {
     #[cfg(unix)]
     {
@@ -134,9 +135,196 @@ pub fn point_out_dir(link: &Path, dir: &Path) -> CargoResult<()> {
                 format!("failed to link `{}` to `{}`", link.display(), dir.display())
             })?;
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let target = std::path::absolute(dir)
+            .with_context(|| format!("failed to resolve `{}`", dir.display()))?;
+        if fs::read_link(link).is_ok_and(|cur| same_windows_link_target(&cur, &target)) {
+            return Ok(());
+        }
+        let parent = link.parent().expect("out-dir link has a parent");
+        paths::create_dir_all(parent)?;
+        set_windows_junction(link, &target).with_context(|| {
+            format!("failed to link `{}` to `{}`", link.display(), dir.display())
+        })?;
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = (link, dir);
     Ok(())
+}
+
+/// Removes an `--out-dir` link without deleting its target directory.
+pub fn remove_out_dir_link(link: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::remove_file(link)
+    }
+    #[cfg(windows)]
+    {
+        // Directory junctions are removed with `remove_dir` on Windows; it
+        // deletes only the reparse point, not the target directory.
+        fs::remove_dir(link)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = link;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn same_windows_link_target(a: &Path, b: &Path) -> bool {
+    fn normalize(p: &Path) -> String {
+        let s = p.to_string_lossy().replace('/', "\\");
+        let s = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{rest}")
+        } else {
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned()
+        };
+        s.to_ascii_lowercase()
+    }
+    normalize(a) == normalize(b)
+}
+
+/// Creates or repoints a Windows directory junction (`IO_REPARSE_TAG_MOUNT_POINT`)
+/// at `target`. Junctions do not require administrator privileges or Developer
+/// Mode, unlike directory symlinks, and updating an existing junction via
+/// `FSCTL_SET_REPARSE_POINT` replaces its target in place.
+#[cfg(windows)]
+fn set_windows_junction(link: &Path, target: &Path) -> std::io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
+    use windows_sys::Win32::System::SystemServices::IO_REPARSE_TAG_MOUNT_POINT;
+
+    const MAXIMUM_REPARSE_DATA_BUFFER_SIZE: usize = 16 * 1024;
+    const REPARSE_HEADER_SIZE: usize = 8;
+    const MOUNT_POINT_HEADER_SIZE: usize = 8;
+    const VERBATIM_PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    const NT_PREFIX: [u16; 4] = [b'\\' as u16, b'?' as u16, b'?' as u16, b'\\' as u16];
+    const UNC_PREFIX: [u16; 4] = [b'U' as u16, b'N' as u16, b'C' as u16, b'\\' as u16];
+
+    let wide: Vec<u16> = target
+        .as_os_str()
+        .encode_wide()
+        .map(|u| if u == b'/' as u16 { b'\\' as u16 } else { u })
+        .collect();
+    if wide.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "junction target contains interior NUL",
+        ));
+    }
+
+    let stripped = wide.strip_prefix(&VERBATIM_PREFIX).unwrap_or(&wide);
+    let mut sub_name = Vec::with_capacity(NT_PREFIX.len() + stripped.len() + UNC_PREFIX.len());
+    sub_name.extend_from_slice(&NT_PREFIX);
+    let print_name = if let Some(unc_rest) = stripped.strip_prefix(&UNC_PREFIX) {
+        sub_name.extend_from_slice(stripped);
+        let mut p = vec![b'\\' as u16, b'\\' as u16];
+        p.extend_from_slice(unc_rest);
+        p
+    } else if let Some(unc_rest) = stripped.strip_prefix(&[b'\\' as u16, b'\\' as u16]) {
+        sub_name.extend_from_slice(&UNC_PREFIX);
+        sub_name.extend_from_slice(unc_rest);
+        stripped.to_vec()
+    } else {
+        sub_name.extend_from_slice(stripped);
+        stripped.to_vec()
+    };
+
+    let (Some(sub_bytes), Some(print_bytes)) = (
+        sub_name.len().checked_mul(2),
+        print_name.len().checked_mul(2),
+    ) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "junction target path is too long",
+        ));
+    };
+    let print_offset = sub_bytes + 2;
+    let reparse_data_len = MOUNT_POINT_HEADER_SIZE + sub_bytes + 2 + print_bytes + 2;
+    let total_len = REPARSE_HEADER_SIZE + reparse_data_len;
+    if total_len > MAXIMUM_REPARSE_DATA_BUFFER_SIZE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "junction target path exceeds Windows reparse data limit",
+        ));
+    }
+
+    // 4-byte-aligned REPARSE_DATA_BUFFER (MountPointReparseBuffer).
+    let mut u16s = Vec::with_capacity(reparse_data_len / 2);
+    u16s.push(0u16); // SubstituteNameOffset
+    u16s.push(sub_bytes as u16); // SubstituteNameLength
+    u16s.push(print_offset as u16); // PrintNameOffset
+    u16s.push(print_bytes as u16); // PrintNameLength
+    u16s.extend_from_slice(&sub_name);
+    u16s.push(0u16);
+    u16s.extend_from_slice(&print_name);
+    u16s.push(0u16);
+
+    let mut words = Vec::with_capacity(total_len.div_ceil(4));
+    words.push(IO_REPARSE_TAG_MOUNT_POINT);
+    words.push(u32::from(reparse_data_len as u16)); // Reserved (high 16 bits) = 0
+    for chunk in u16s.chunks(2) {
+        let lo = u32::from(chunk[0]);
+        let hi = u32::from(chunk.get(1).copied().unwrap_or(0));
+        words.push(lo | (hi << 16));
+    }
+
+    let created = match fs::create_dir(link) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(e) => return Err(e),
+    };
+
+    let apply = || -> std::io::Result<()> {
+        let file = fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(link)?;
+        let mut returned = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(),
+                FSCTL_SET_REPARSE_POINT,
+                words.as_ptr().cast::<c_void>(),
+                total_len as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    };
+
+    match apply() {
+        Ok(()) => Ok(()),
+        Err(err) if created => {
+            let _ = fs::remove_dir(link);
+            Err(err)
+        }
+        Err(_) => {
+            // Caller holds `lock_out_dir`; replace a mismatched link or stale entry.
+            let _ = fs::remove_dir(link).or_else(|_| fs::remove_file(link));
+            fs::create_dir(link)?;
+            apply().inspect_err(|_| {
+                let _ = fs::remove_dir(link);
+            })
+        }
+    }
 }
 
 /// Locks an `--out-dir` link for the duration of a compile, so two checkouts
@@ -813,5 +1001,39 @@ mod tests {
             files(&test),
             ["Cargo.toml", "tests/t.rs", "tests/common/mod.rs"]
         );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn point_out_dir_creates_repoints_and_removes_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out1 = tmp.path().join("out1");
+        let out2 = tmp.path().join("out2");
+        fs::create_dir_all(&out1).unwrap();
+        fs::create_dir_all(&out2).unwrap();
+        let link = tmp.path().join(OUT_LINKS_DIR).join("foo-1234");
+
+        point_out_dir(&link, &out1).unwrap();
+        assert!(link.is_symlink());
+        assert!(link.exists());
+        fs::write(link.join("a.txt"), "one").unwrap();
+        assert_eq!(fs::read_to_string(out1.join("a.txt")).unwrap(), "one");
+
+        // Idempotent when already pointing to the same directory.
+        point_out_dir(&link, &out1).unwrap();
+        assert_eq!(fs::read_to_string(link.join("a.txt")).unwrap(), "one");
+
+        // Repointing switches the visible directory without touching the old one.
+        point_out_dir(&link, &out2).unwrap();
+        assert!(!link.join("a.txt").exists());
+        fs::write(link.join("b.txt"), "two").unwrap();
+        assert_eq!(fs::read_to_string(out2.join("b.txt")).unwrap(), "two");
+        assert_eq!(fs::read_to_string(out1.join("a.txt")).unwrap(), "one");
+
+        // Removing the link leaves the target directory intact.
+        remove_out_dir_link(&link).unwrap();
+        assert!(!link.is_symlink());
+        assert!(!link.exists());
+        assert_eq!(fs::read_to_string(out2.join("b.txt")).unwrap(), "two");
     }
 }

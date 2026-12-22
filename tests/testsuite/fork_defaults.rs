@@ -868,7 +868,7 @@ fn worktrees_share_incremental_caches() {
         .env("CARGO_INCREMENTAL", "1")
         .arg("-v")
         .with_stderr_contains("[..] -Zremap-cwd-prefix=.[..]");
-    if cfg!(unix) {
+    if cfg!(any(unix, windows)) {
         // rustc writes through a link that stays the same across edits.
         build.with_stderr_contains(
             "[..]--out-dir [ROOT]/home/.cargo/targets/foo-[..]/debug/.out/bar-[..]",

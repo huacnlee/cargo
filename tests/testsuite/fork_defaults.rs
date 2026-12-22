@@ -1060,3 +1060,44 @@ fn parallel_builds_of_shared_deps_do_not_deadlock() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+/// A build script overridden in the config never runs, so it leaves no record
+/// of what it depends on. That must not make it, and what depends on it, dirty.
+#[cargo_test]
+fn overridden_build_scripts_stay_fresh() {
+    let p = git::new("ws", |p| {
+        p.file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "foo"
+            version = "0.1.0"
+            edition = "2015"
+            links = "foo"
+            build = "build.rs"
+            "#,
+        )
+        .file("build.rs", "fn main() { panic!(\"overridden\") }")
+        .file("src/lib.rs", "")
+        .file(
+            ".cargo/config.toml",
+            &format!(
+                "[target.{}.foo]\nrustc-cfg = [\"overridden\"]\n",
+                cargo_test_support::rustc_host()
+            ),
+        )
+    });
+    let repo = git2::Repository::open(p.root()).unwrap();
+    let wt = paths::root().join("ws-wt");
+    repo.worktree("ws-wt", &wt, Some(&git2::WorktreeAddOptions::new()))
+        .unwrap();
+
+    fork_cargo(&p, "build").run();
+    for dir in [p.root(), wt] {
+        fork_cargo(&p, "build -v")
+            .cwd(dir)
+            .with_stderr_contains("[FRESH] foo v0.1.0 ([..])")
+            .with_stderr_does_not_contain("[DIRTY] [..]")
+            .run();
+    }
+}

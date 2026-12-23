@@ -299,6 +299,98 @@ fn nonexistent(expected: impl IntoData) {
 }
 
 #[cargo_test]
+fn download_failure_shows_body_404() {
+    download_failure_shows_body(
+        404,
+        str![[r#"
+[UPDATING] `dummy-registry` index
+[LOCKING] 1 package to highest compatible version
+[DOWNLOADING] crates ...
+[ERROR] failed to download from `http://[..]/dl/bar/0.0.1/download`
+
+Caused by:
+  failed to get successful HTTP response from `http://[..]/dl/bar/0.0.1/download` (127.0.0.1), got 404
+  body:
+  a custom body
+
+"#]],
+    );
+}
+
+#[cargo_test]
+fn download_failure_shows_body_410() {
+    download_failure_shows_body(
+        410,
+        str![[r#"
+[UPDATING] `dummy-registry` index
+[LOCKING] 1 package to highest compatible version
+[DOWNLOADING] crates ...
+[ERROR] failed to download from `http://[..]/dl/bar/0.0.1/download`
+
+Caused by:
+  failed to get successful HTTP response from `http://[..]/dl/bar/0.0.1/download` (127.0.0.1), got 410
+  body:
+  a custom body
+
+"#]],
+    );
+}
+
+#[cargo_test]
+fn download_failure_shows_body_451() {
+    download_failure_shows_body(
+        451,
+        str![[r#"
+[UPDATING] `dummy-registry` index
+[LOCKING] 1 package to highest compatible version
+[DOWNLOADING] crates ...
+[ERROR] failed to download from `http://[..]/dl/bar/0.0.1/download`
+
+Caused by:
+  failed to get successful HTTP response from `http://[..]/dl/bar/0.0.1/download` (127.0.0.1), got 451
+  body:
+  a custom body
+
+"#]],
+    );
+}
+
+fn download_failure_shows_body(code: u32, expected: impl IntoData) {
+    let _registry = RegistryBuilder::new()
+        .http_index()
+        .add_responder("/dl/bar/0.0.1/download", move |_req, _server| Response {
+            code,
+            headers: vec![],
+            body: b"a custom body".to_vec(),
+        })
+        .build();
+
+    Package::new("bar", "0.0.1").publish();
+
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2015"
+                authors = []
+
+                [dependencies]
+                bar = "0.0.1"
+            "#,
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+
+    p.cargo("fetch")
+        .with_status(101)
+        .with_stderr_data(expected)
+        .run();
+}
+
+#[cargo_test]
 fn wrong_case_http() {
     let _server = setup_http();
     wrong_case(str![[r#"
@@ -1028,10 +1120,8 @@ fn yanks_in_lockfiles_are_ok_http() {
 "#]],
         str![[r#"
 [UPDATING] `dummy-registry` index
-[ERROR] failed to select a version for the requirement `bar = "*"`
-  version 0.0.1 is yanked
-location searched: `dummy-registry` index (which is replacing registry `crates-io`)
-required by package `foo v0.0.1 ([ROOT]/foo)`
+[LOCKING] 0 packages to highest compatible versions
+[NOTE] pass `--verbose` to see 1 unchanged dependency yanked
 
 "#]],
     );
@@ -1046,10 +1136,8 @@ fn yanks_in_lockfiles_are_ok_git() {
 "#]],
         str![[r#"
 [UPDATING] `dummy-registry` index
-[ERROR] failed to select a version for the requirement `bar = "*"`
-  version 0.0.1 is yanked
-location searched: `dummy-registry` index (which is replacing registry `crates-io`)
-required by package `foo v0.0.1 ([ROOT]/foo)`
+[LOCKING] 0 packages to highest compatible versions
+[NOTE] pass `--verbose` to see 1 unchanged dependency yanked
 
 "#]],
     );
@@ -1086,10 +1174,7 @@ fn yanks_in_lockfiles_are_ok(expected_check: impl IntoData, expected_update: imp
 
     p.cargo("check").with_stderr_data(expected_check).run();
 
-    p.cargo("update")
-        .with_status(101)
-        .with_stderr_data(expected_update)
-        .run();
+    p.cargo("update").with_stderr_data(expected_update).run();
 }
 
 #[cargo_test]
@@ -1102,16 +1187,15 @@ fn yanks_in_lockfiles_are_ok_for_other_update_http() {
 "#]],
         str![[r#"
 [UPDATING] `dummy-registry` index
-[ERROR] failed to select a version for the requirement `bar = "*"`
-  version 0.0.1 is yanked
-location searched: `dummy-registry` index (which is replacing registry `crates-io`)
-required by package `foo v0.0.1 ([ROOT]/foo)`
+[LOCKING] 1 package to highest compatible version
+[UPDATING] baz v0.0.1 -> v0.0.2
+[NOTE] pass `--verbose` to see 1 unchanged dependency yanked
 
 "#]],
         str![[r#"
 [UPDATING] `dummy-registry` index
-[LOCKING] 1 package to highest compatible version
-[UPDATING] baz v0.0.1 -> v0.0.2
+[LOCKING] 0 packages to highest compatible versions
+[NOTE] pass `--verbose` to see 1 unchanged dependency yanked
 
 "#]],
     );
@@ -1126,16 +1210,15 @@ fn yanks_in_lockfiles_are_ok_for_other_update_git() {
 "#]],
         str![[r#"
 [UPDATING] `dummy-registry` index
-[ERROR] failed to select a version for the requirement `bar = "*"`
-  version 0.0.1 is yanked
-location searched: `dummy-registry` index (which is replacing registry `crates-io`)
-required by package `foo v0.0.1 ([ROOT]/foo)`
+[LOCKING] 1 package to highest compatible version
+[UPDATING] baz v0.0.1 -> v0.0.2
+[NOTE] pass `--verbose` to see 1 unchanged dependency yanked
 
 "#]],
         str![[r#"
 [UPDATING] `dummy-registry` index
-[LOCKING] 1 package to highest compatible version
-[UPDATING] baz v0.0.1 -> v0.0.2
+[LOCKING] 0 packages to highest compatible versions
+[NOTE] pass `--verbose` to see 1 unchanged dependency yanked
 
 "#]],
     );
@@ -1181,10 +1264,7 @@ fn yanks_in_lockfiles_are_ok_for_other_update(
 
     Package::new("baz", "0.0.2").publish();
 
-    p.cargo("update")
-        .with_status(101)
-        .with_stderr_data(expected_update)
-        .run();
+    p.cargo("update").with_stderr_data(expected_update).run();
 
     p.cargo("update baz")
         .with_stderr_data(expected_other_update)
@@ -1620,6 +1700,67 @@ fn relying_on_unavailable_is_bad() {
 location searched: `dummy-registry` index (which is replacing registry `crates-io`)
 required by package `bar v0.0.1`
     ... which satisfies dependency `bar = "*"` of package `foo v0.0.1 ([ROOT]/foo)`
+[NOTE] for more information about baz 0.0.2, visit https://crates.io/crates/baz/0.0.2
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn multiple_unavailable_versions_are_bad_http() {
+    let _server = setup_http();
+    multiple_unavailable_versions_are_bad();
+}
+
+#[cargo_test]
+fn multiple_unavailable_versions_are_bad_git() {
+    multiple_unavailable_versions_are_bad();
+}
+
+fn multiple_unavailable_versions_are_bad() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2015"
+                authors = []
+
+                [dependencies]
+                bar = "*"
+
+                [lints.cargo]
+                default = "allow"
+            "#,
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+
+    Package::new("bar", "0.0.1")
+        .availability(Package::UNAVAILABLE)
+        .publish();
+    Package::new("bar", "0.0.3")
+        .availability(Package::UNAVAILABLE)
+        .publish();
+    Package::new("bar", "0.0.2")
+        .availability(Package::UNAVAILABLE)
+        .publish();
+
+    p.cargo("generate-lockfile")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[ERROR] failed to select a version for the requirement `bar = "*"`
+  version 0.0.1 is unavailable
+  version 0.0.2 is unavailable
+  version 0.0.3 is unavailable
+location searched: `dummy-registry` index (which is replacing registry `crates-io`)
+required by package `foo v0.0.1 ([ROOT]/foo)`
+[NOTE] for more information about bar 0.0.3, visit https://crates.io/crates/bar/0.0.3
 
 "#]])
         .run();
@@ -1749,6 +1890,9 @@ fn unavailable_in_lockfiles_are_bad() {
   version 0.0.1 is unavailable
 location searched: `dummy-registry` index (which is replacing registry `crates-io`)
 required by package `foo v0.0.1 ([ROOT]/foo)`
+[NOTE] for more information about bar 0.0.1, visit https://crates.io/crates/bar/0.0.1
+[HELP] to select a different version, run `cargo update bar@0.0.1`
+[HELP] alternatively, change the requirement in Cargo.toml
 
 "#]])
         .run();
@@ -1763,6 +1907,7 @@ required by package `foo v0.0.1 ([ROOT]/foo)`
   version 0.0.1 is unavailable
 location searched: `dummy-registry` index (which is replacing registry `crates-io`)
 required by package `foo v0.0.1 ([ROOT]/foo)`
+[NOTE] for more information about bar 0.0.1, visit https://crates.io/crates/bar/0.0.1
 
 "#]])
         .run();
@@ -1824,6 +1969,9 @@ fn unavailable_take_precedence_over_yanked_and_is_bad_in_lockfiles() {
   version 0.0.1 is unavailable
 location searched: `dummy-registry` index (which is replacing registry `crates-io`)
 required by package `foo v0.0.1 ([ROOT]/foo)`
+[NOTE] for more information about bar 0.0.1, visit https://crates.io/crates/bar/0.0.1
+[HELP] to select a different version, run `cargo update bar@0.0.1`
+[HELP] alternatively, change the requirement in Cargo.toml
 
 "#]])
         .run();
@@ -1838,6 +1986,7 @@ required by package `foo v0.0.1 ([ROOT]/foo)`
   version 0.0.1 is unavailable
 location searched: `dummy-registry` index (which is replacing registry `crates-io`)
 required by package `foo v0.0.1 ([ROOT]/foo)`
+[NOTE] for more information about bar 0.0.1, visit https://crates.io/crates/bar/0.0.1
 
 "#]])
         .run();
@@ -1908,6 +2057,7 @@ fn unavailable_in_lockfiles_are_ok_for_other_update() {
   version 0.0.1 is unavailable
 location searched: `dummy-registry` index (which is replacing registry `crates-io`)
 required by package `foo v0.0.1 ([ROOT]/foo)`
+[NOTE] for more information about bar 0.0.1, visit https://crates.io/crates/bar/0.0.1
 
 "#]])
         .run();
@@ -1922,6 +2072,9 @@ required by package `foo v0.0.1 ([ROOT]/foo)`
   version 0.0.1 is unavailable
 location searched: `dummy-registry` index (which is replacing registry `crates-io`)
 required by package `foo v0.0.1 ([ROOT]/foo)`
+[NOTE] for more information about bar 0.0.1, visit https://crates.io/crates/bar/0.0.1
+[HELP] to select a different version, run `cargo update bar@0.0.1`
+[HELP] alternatively, change the requirement in Cargo.toml
 
 "#]])
         .run();
@@ -1984,6 +2137,7 @@ fn unavailable_in_lockfiles_is_not_ok_despite_new_dep() {
   version 0.0.1 is unavailable
 location searched: `dummy-registry` index (which is replacing registry `crates-io`)
 required by package `foo v0.0.1 ([ROOT]/foo)`
+[NOTE] for more information about bar 0.0.1, visit https://crates.io/crates/bar/0.0.1
 
 "#]])
         .run();
@@ -2838,7 +2992,7 @@ fn update_multiple_packages_http() {
 [LOCKING] 2 packages to highest compatible versions
 [UPDATING] a v0.1.0 -> v0.1.1
 [UPDATING] b v0.1.0 -> v0.1.1
-[NOTE] pass `--verbose` to see 1 unchanged dependencies behind latest
+[NOTE] pass `--verbose` to see 1 unchanged dependency behind latest
 
 "#]],
         str![[r#"
@@ -2870,7 +3024,7 @@ fn update_multiple_packages_git() {
 [LOCKING] 2 packages to highest compatible versions
 [UPDATING] a v0.1.0 -> v0.1.1
 [UPDATING] b v0.1.0 -> v0.1.1
-[NOTE] pass `--verbose` to see 1 unchanged dependencies behind latest
+[NOTE] pass `--verbose` to see 1 unchanged dependency behind latest
 
 "#]],
         str![[r#"

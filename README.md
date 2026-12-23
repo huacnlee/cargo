@@ -162,7 +162,9 @@ directories (2.3 GB and 0.4 GB) plus the shared dependencies (2.2 GB).
 - **Dependencies are shared by every project.** Registry and git dependencies
   build once in `~/.cargo/targets/shared-deps/` and are reused by any project
   that needs the same version, features and profile, the way Go's build cache
-  works. `cargo check`, clippy, rust-analyzer and `cargo doc` use the same
+  works. Projects that build them differently (another linker or
+  `RUSTFLAGS`, other values of the variables a build script watches) keep a
+  copy each instead of rebuilding each other's. `cargo check`, clippy, rust-analyzer and `cargo doc` use the same
   builds instead of checking each dependency again: after a build, a check
   only looks at your own crates.
 - **Your own crates are shared by worktrees too.** A workspace crate is keyed
@@ -208,7 +210,7 @@ directories (2.3 GB and 0.4 GB) plus the shared dependencies (2.2 GB).
   removed.
 - **Worktrees build at the same time.** Fine-grained locking is on. When two
   builds need the same dependency at once, one compiles it and the other
-  reuses the result.
+  reuses the result, showing `Blocking` while it waits.
 - **Less debug info in dev builds.** Line tables for workspace members, none
   for dependencies. A `debug` setting in your profile still wins.
 - **Metadata stored once on nightly.** An rlib normally carries a copy of its
@@ -316,10 +318,11 @@ cargo build --release
 ## Adding new subcommands to Cargo
 
 Cargo is designed to be extensible with new subcommands without having to modify
-Cargo itself. See [the Wiki page][third-party-subcommands] for more details and
-a list of known community-developed subcommands.
+Cargo itself. See [Custom subcommands] for more details and the [Cargo Plugins
+category] on crates.io for a list of community-developed subcommands.
 
-[third-party-subcommands]: https://github.com/rust-lang/cargo/wiki/Third-party-cargo-subcommands
+[Custom subcommands]: https://doc.rust-lang.org/cargo/reference/external-tools.html#custom-subcommands
+[Cargo Plugins category]: https://crates.io/categories/development-tools::cargo-plugins
 
 
 ## Releases

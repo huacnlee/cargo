@@ -13,6 +13,7 @@ use cargo_util_schemas::manifest::TomlTrimPaths;
 use tracing::{debug, warn};
 
 use super::{BuildContext, BuildRunner, CompileKind, FileFlavor, Layout};
+use crate::compiler::fingerprint;
 use crate::compiler::layout::BuildDirLayout;
 use crate::compiler::shared_storage::SharedStorage;
 use crate::compiler::shared_units::OUT_LINKS_DIR;
@@ -204,8 +205,12 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
         target: HashMap<CompileTarget, Layout>,
     ) -> CargoResult<CompilationFiles<'a, 'gctx>> {
         let mut metas = HashMap::default();
+        let shared = |kind: CompileKind| match kind {
+            CompileKind::Host => host.shared_build_dir(),
+            CompileKind::Target(target_kind) => target[&target_kind].shared_build_dir(),
+        };
         for unit in &build_runner.bcx.roots {
-            metadata_of(unit, build_runner, &mut metas);
+            metadata_of(unit, build_runner, &shared, &mut metas);
         }
         let outputs = metas
             .keys()
@@ -359,12 +364,6 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
         self.host.build_dir().root()
     }
 
-    /// Returns the host `out` directory path for a given build unit.
-    pub fn host_deps(&self, unit: &Unit) -> PathBuf {
-        let dir = self.pkg_dir(unit);
-        self.unit_build_dir(CompileKind::Host, unit).out(&dir)
-    }
-
     /// Returns the `out` directory for the specified unit.
     pub fn out_dir(&self, unit: &Unit) -> PathBuf {
         if uses_unit_local_build_script_out_dir(unit) {
@@ -476,19 +475,8 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
     /// The "prefix" should be something to distinguish the file from other
     /// files in the fingerprint directory.
     pub fn fingerprint_file_path(&self, unit: &Unit, prefix: &str) -> PathBuf {
-        // Different targets need to be distinguished in the
-        let kind = unit.target.kind().description();
-        let flavor = if unit.mode.is_any_test() {
-            "test-"
-        } else if unit.mode.is_doc() {
-            "doc-"
-        } else if unit.mode.is_run_custom_build() {
-            "run-"
-        } else {
-            ""
-        };
-        let name = format!("{}{}{}-{}", prefix, flavor, kind, unit.target.name());
-        self.fingerprint_dir(unit).join(name)
+        self.fingerprint_dir(unit)
+            .join(fingerprint_file_name(unit, prefix))
     }
 
     /// Path where compiler output is cached.
@@ -857,6 +845,9 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
     }
 }
 
+/// The build-dir shared between workspaces for each kind, if there is one.
+type SharedBuildDirs<'l> = dyn Fn(CompileKind) -> Option<&'l BuildDirLayout> + 'l;
+
 /// Gets the metadata hash for the given [`Unit`].
 ///
 /// When a metadata hash doesn't exist for the given unit,
@@ -865,13 +856,14 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
 fn metadata_of<'a>(
     unit: &Unit,
     build_runner: &BuildRunner<'_, '_>,
+    shared: &SharedBuildDirs<'_>,
     metas: &'a mut HashMap<Unit, Metadata>,
 ) -> &'a Metadata {
     if !metas.contains_key(unit) {
-        let meta = compute_metadata(unit, build_runner, metas);
+        let meta = compute_metadata(unit, build_runner, shared, metas);
         metas.insert(unit.clone(), meta);
         for dep in build_runner.unit_deps(unit) {
-            metadata_of(&dep.unit, build_runner, metas);
+            metadata_of(&dep.unit, build_runner, shared, metas);
         }
     }
     &metas[unit]
@@ -881,13 +873,14 @@ fn metadata_of<'a>(
 fn compute_metadata(
     unit: &Unit,
     build_runner: &BuildRunner<'_, '_>,
+    shared: &SharedBuildDirs<'_>,
     metas: &mut HashMap<Unit, Metadata>,
 ) -> Metadata {
     let bcx = &build_runner.bcx;
     let deps_metadata = build_runner
         .unit_deps(unit)
         .iter()
-        .map(|dep| *metadata_of(&dep.unit, build_runner, metas))
+        .map(|dep| *metadata_of(&dep.unit, build_runner, shared, metas))
         .collect::<Vec<_>>();
     let c_extra_filename = use_extra_filename(bcx, unit);
     let pkg_dir = use_pkg_dir(unit);
@@ -1044,12 +1037,37 @@ fn compute_metadata(
         }
     }
 
+    // The build-dir shared between workspaces holds this unit.
+    let shared_build_dir = if unit.pkg.package_id().source_id().is_path() {
+        None
+    } else {
+        shared(unit.kind)
+    };
+    if shared_build_dir.is_some() {
+        // Settings that otherwise only go into the fingerprint: workspaces
+        // configured differently must not build the same unit directory.
+        fingerprint::unit_settings_hash(build_runner, unit)
+            .unwrap_or_default()
+            .hash(&mut unit_id_hasher);
+        if unit.mode.is_run_custom_build() {
+            // Runs did not take the unit's lock before, so two could write
+            // one `OUT_DIR` at once and leave broken files in it, and in the
+            // units built from it, that look fresh. Never use those again.
+            "locked-build-script-run".hash(&mut unit_id_hasher);
+        }
+    }
+
     let c_metadata = UnitHash(Hasher::finish(&c_metadata_hasher));
     let mut unit_id = UnitHash(Hasher::finish(&unit_id_hasher));
     if let Some(shared_units) = &build_runner.shared_units
         && content_hash.is_some()
     {
         unit_id = shared_units.variant_id(unit, unit_id);
+    }
+    if let Some(layout) = shared_build_dir
+        && unit.mode.is_run_custom_build()
+    {
+        unit_id = script_env_variant_id(build_runner, unit, layout, unit_id);
     }
 
     Metadata {
@@ -1061,6 +1079,56 @@ fn compute_metadata(
             && unit.pkg.package_id().source_id().is_path(),
         pkg_dir,
     }
+}
+
+/// The `unit_id` of the run of a build script in the build-dir shared between
+/// workspaces for the values this build gives the environment variables the
+/// script watches (`rerun-if-env-changed`), given the hash `id` of everything
+/// else.
+///
+/// Those values go into the fingerprint of the run, and of every unit that
+/// depends on it, once the script has printed which it watches. So two
+/// workspaces that set them differently would otherwise build the same unit
+/// directories to different fingerprints (see
+/// [`fingerprint::unit_settings_hash`]). The first values a unit is run with
+/// keep `id`; others mix themselves into it.
+fn script_env_variant_id(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+    layout: &BuildDirLayout,
+    mut id: UnitHash,
+) -> UnitHash {
+    let Ok(env_config) = build_runner.bcx.gctx.env_config() else {
+        return id;
+    };
+    let name = fingerprint_file_name(unit, "");
+    // Each step goes to the unit run with the values this build gives the
+    // variables the previous one watches, until one ran with them or has not
+    // run yet.
+    loop {
+        let pkg_dir = format!("{}/{}", unit.pkg.package_id().name(), id);
+        let loc = layout.fingerprint(&pkg_dir).join(&name);
+        let Some(ours) = fingerprint::script_env_mismatch(&loc, env_config) else {
+            return id;
+        };
+        id = UnitHash(util::hash_u64((id, ours)));
+    }
+}
+
+/// The name of the fingerprint file of `unit` in its fingerprint directory.
+fn fingerprint_file_name(unit: &Unit, prefix: &str) -> String {
+    // Different targets need to be distinguished in the
+    let kind = unit.target.kind().description();
+    let flavor = if unit.mode.is_any_test() {
+        "test-"
+    } else if unit.mode.is_doc() {
+        "doc-"
+    } else if unit.mode.is_run_custom_build() {
+        "run-"
+    } else {
+        ""
+    };
+    format!("{}{}{}-{}", prefix, flavor, kind, unit.target.name())
 }
 
 /// HACK: Detect the *potential* presence of `--remap-path-prefix`

@@ -36,7 +36,9 @@ pub fn alternate() -> &'static str {
 
 /// A possible alternate target-tuple to build with.
 pub(crate) fn try_alternate() -> Option<&'static str> {
-    if cfg!(target_os = "macos") {
+    if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        Some("aarch64-apple-darwin")
+    } else if cfg!(target_os = "macos") {
         Some("x86_64-apple-darwin")
     } else if cfg!(target_os = "linux") {
         Some("i686-unknown-linux-gnu")
@@ -50,7 +52,9 @@ pub(crate) fn try_alternate() -> Option<&'static str> {
 }
 
 pub fn alternate_arch() -> &'static str {
-    if cfg!(target_os = "macos") {
+    if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        "aarch64"
+    } else if cfg!(target_os = "macos") {
         "x86_64"
     } else {
         "x86"

@@ -1,7 +1,7 @@
 //! Tests for the `cargo update` command.
 
-use cargo_test_support::registry::{self, Package};
-use cargo_test_support::{basic_lib_manifest, basic_manifest, git, project, str};
+use cargo_test_support::registry::{self, Package, registry_path};
+use cargo_test_support::{basic_lib_manifest, basic_manifest, git, paths, project, str};
 
 use crate::prelude::*;
 
@@ -169,7 +169,7 @@ fn conservative() {
 [UPDATING] `dummy-registry` index
 [LOCKING] 1 package to highest compatible version
 [UPDATING] serde v0.1.0 -> v0.1.1
-[NOTE] pass `--verbose` to see 1 unchanged dependencies behind latest
+[NOTE] pass `--verbose` to see 1 unchanged dependency behind latest
 
 "#]])
         .run();
@@ -536,7 +536,231 @@ fn update_precise_do_not_force_update_deps() {
         .with_stderr_data(str![[r#"
 [UPDATING] `dummy-registry` index
 [UPDATING] serde v0.2.1 -> v0.2.2
-[NOTE] pass `--verbose` to see 1 unchanged dependencies behind latest
+[NOTE] pass `--verbose` to see 1 unchanged dependency behind latest
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn update_fixing_unavailable() {
+    Package::new("serde", "0.1.0").publish();
+
+    let p = project()
+        .file("src/lib.rs", "")
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2015"
+                authors = []
+
+                [dependencies]
+                serde = "=0.1"
+            "#,
+        )
+        .build();
+
+    p.cargo("check")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .run();
+
+    // make the version unavailable but publish an alternative
+    registry_path().join("se/rd/serde").rm_rf();
+    Package::new("serde", "0.1.0")
+        .availability(Package::UNAVAILABLE)
+        .publish();
+    Package::new("serde", "0.1.1").publish();
+
+    // Force the next check to see the change to the locked version availability.
+    paths::cargo_home().join("registry/index").rm_rf();
+
+    p.cargo("check")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[ERROR] failed to select a version for the requirement `serde = "=0.1"` (locked to 0.1.0)
+  version 0.1.0 is unavailable
+location searched: `dummy-registry` index (which is replacing registry `crates-io`)
+required by package `foo v0.0.1 ([ROOT]/foo)`
+[NOTE] for more information about serde 0.1.0, visit https://crates.io/crates/serde/0.1.0
+[HELP] to select a different version, run `cargo update serde@0.1.0`
+[HELP] alternatively, change the requirement in Cargo.toml
+
+"#]])
+        .run();
+
+    // now fix it with an update
+    p.cargo("update serde@0.1.0")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[LOCKING] 1 package to highest compatible version
+[UPDATING] serde v0.1.0 -> v0.1.1
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn update_not_fixing_unavailable() {
+    Package::new("serde", "0.1.0").publish();
+
+    let p = project()
+        .file("src/lib.rs", "")
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2015"
+                authors = []
+
+                [dependencies]
+                serde = "=0.1"
+            "#,
+        )
+        .build();
+
+    p.cargo("check")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .run();
+
+    // publish unavailable versions instead
+    registry_path().join("se/rd/serde").rm_rf();
+    Package::new("serde", "0.1.0")
+        .availability(Package::UNAVAILABLE)
+        .publish();
+    Package::new("serde", "0.1.1")
+        .availability(Package::UNAVAILABLE)
+        .publish();
+
+    // Force the next check to see the change to the locked version availability.
+    paths::cargo_home().join("registry/index").rm_rf();
+
+    p.cargo("check")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[ERROR] failed to select a version for the requirement `serde = "=0.1"` (locked to 0.1.0)
+  version 0.1.0 is unavailable
+location searched: `dummy-registry` index (which is replacing registry `crates-io`)
+required by package `foo v0.0.1 ([ROOT]/foo)`
+[NOTE] for more information about serde 0.1.0, visit https://crates.io/crates/serde/0.1.0
+[HELP] to select a different version, run `cargo update serde@0.1.0`
+[HELP] alternatively, change the requirement in Cargo.toml
+
+"#]])
+        .run();
+
+    // update continues to fail
+    p.cargo("update serde@0.1.0")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[ERROR] failed to select a version for the requirement `serde = "=0.1"`
+  version 0.1.0 is unavailable
+  version 0.1.1 is unavailable
+location searched: `dummy-registry` index (which is replacing registry `crates-io`)
+required by package `foo v0.0.1 ([ROOT]/foo)`
+[NOTE] for more information about serde 0.1.1, visit https://crates.io/crates/serde/0.1.1
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn update_downgrades_unavailable() {
+    Package::new("serde", "0.1.0").publish();
+    Package::new("serde", "0.1.1").publish();
+
+    let p = project()
+        .file("src/lib.rs", "")
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2015"
+                authors = []
+
+                [dependencies]
+                serde = "0.1"
+
+                [lints.cargo]
+                default = "allow"
+            "#,
+        )
+        .build();
+
+    p.cargo("generate-lockfile")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .run();
+
+    // make the locked newer version unavailable, keeping the older version available
+    registry_path().join("se/rd/serde").rm_rf();
+    Package::new("serde", "0.1.0").publish();
+    Package::new("serde", "0.1.1")
+        .availability(Package::UNAVAILABLE)
+        .publish();
+
+    // Force the next check to see the change to the locked version availability.
+    paths::cargo_home().join("registry/index").rm_rf();
+
+    p.cargo("check")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[ERROR] failed to select a version for the requirement `serde = "^0.1"` (locked to 0.1.1)
+  version 0.1.1 is unavailable
+location searched: `dummy-registry` index (which is replacing registry `crates-io`)
+required by package `foo v0.0.1 ([ROOT]/foo)`
+[NOTE] for more information about serde 0.1.1, visit https://crates.io/crates/serde/0.1.1
+[HELP] to select a different version, run `cargo update serde@0.1.1`
+[HELP] alternatively, change the requirement in Cargo.toml
+
+"#]])
+        .run();
+
+    let lockfile = p.read_lockfile();
+
+    // a full update downgrades to the available version
+    p.cargo("update")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[LOCKING] 1 package to highest compatible version
+[DOWNGRADING] serde v0.1.1 -> v0.1.0
+
+"#]])
+        .run();
+
+    // so does a targeted update of the unavailable version
+    p.change_file("Cargo.lock", &lockfile);
+    p.cargo("update serde@0.1.1")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[LOCKING] 1 package to highest compatible version
+[DOWNGRADING] serde v0.1.1 -> v0.1.0
 
 "#]])
         .run();
@@ -922,7 +1146,7 @@ fn dry_run_update() {
 [UPDATING] `dummy-registry` index
 [LOCKING] 1 package to highest compatible version
 [UPDATING] serde v0.1.0 -> v0.1.1
-[NOTE] pass `--verbose` to see 1 unchanged dependencies behind latest
+[NOTE] pass `--verbose` to see 1 unchanged dependency behind latest
 [WARNING] not updating lockfile due to dry run
 
 "#]])
@@ -1486,6 +1710,7 @@ fn precise_unavailable() {
   version 0.1.1 is unavailable
 location searched: `dummy-registry` index (which is replacing registry `crates-io`)
 required by package `foo v0.0.0 ([ROOT]/foo)`
+[NOTE] for more information about bar 0.1.1, visit https://crates.io/crates/bar/0.1.1
 
 "#]])
         .run();
@@ -1551,8 +1776,8 @@ dependencies = [
     p.cargo("update")
         .with_stderr_data(str![[r#"
 [UPDATING] `dummy-registry` index
-[LOCKING] 1 package to highest compatible version
-[DOWNGRADING] bar v0.1.1 -> v0.1.0
+[LOCKING] 0 packages to highest compatible versions
+[NOTE] pass `--verbose` to see 1 unchanged dependency yanked
 
 "#]])
         .run();
@@ -1566,9 +1791,9 @@ version = 4
 
 [[package]]
 name = "bar"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1d74e64b633a70e85165be49ae45a2c2ed12015c29123c1192de631adfd511a"
+checksum = "066d47ecb87b8f5fecfbf8767aab6f6dc392b248d8e7f2c3f3bf547577cdc1b0"
 
 [[package]]
 name = "foo"
@@ -1579,6 +1804,31 @@ dependencies = [
 
 "##]],
     );
+
+    p.cargo("update --verbose")
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[RUNNING] `git [..] fetch [..]`
+From [ROOTURL]/registry
+ = [up to date]      HEAD       -> origin/HEAD
+[LOCKING] 0 packages to highest compatible versions
+[UNCHANGED] bar v0.1.1 (yanked)
+[NOTE] to see how you depend on a package, run `cargo tree --invert <dep>@<ver>`
+
+"#]])
+        .run();
+
+    // A newer non-yanked version is published.
+    Package::new("bar", "0.1.2").publish();
+
+    p.cargo("update")
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[LOCKING] 1 package to highest compatible version
+[UPDATING] bar v0.1.1 -> v0.1.2
+
+"#]])
+        .run();
 }
 
 #[cargo_test]
@@ -1620,6 +1870,43 @@ fn precise_yanked_multiple_presence() {
     // Use yanked version.
     let lockfile = p.read_lockfile();
     assert!(lockfile.contains("\nname = \"bar\"\nversion = \"0.1.1\""));
+}
+
+#[cargo_test]
+fn update_yanked_transitive_dependency_with_exact_requirement() {
+    Package::new("bar", "0.1.0").publish();
+    Package::new("bar", "0.1.1").publish();
+    Package::new("parent", "0.1.0")
+        .dep("bar", "=0.1.1")
+        .publish();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+
+                [dependencies]
+                parent = "0.1"
+            "#,
+        )
+        .file("src/lib.rs", "")
+        .build();
+
+    p.cargo("generate-lockfile").run();
+
+    registry::registry_path().join("3").rm_rf();
+    Package::new("bar", "0.1.0").publish();
+    Package::new("bar", "0.1.1").yanked(true).publish();
+
+    p.cargo("update bar")
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[LOCKING] 0 packages to highest compatible versions
+[NOTE] pass `--verbose` to see 1 unchanged dependency yanked
+
+"#]])
+        .run();
 }
 
 /// This pins down today's behavior.
@@ -2194,7 +2481,7 @@ fn update_with_missing_feature() {
         .with_stderr_data(str![[r#"
 [UPDATING] `dummy-registry` index
 [LOCKING] 0 packages to highest compatible versions
-[NOTE] pass `--verbose` to see 1 unchanged dependencies behind latest
+[NOTE] pass `--verbose` to see 1 unchanged dependency behind latest
 
 "#]])
         .run();

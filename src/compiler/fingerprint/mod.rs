@@ -390,6 +390,7 @@ use std::fs;
 use std::fs::File;
 use std::hash::{self, Hash, Hasher};
 use std::io::{self};
+use std::mem;
 use std::ops::Not;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -413,7 +414,7 @@ use super::Job;
 use super::Unit;
 use super::UnitIndex;
 use super::Work;
-use super::custom_build::BuildDeps;
+use super::custom_build::{BuildDeps, BuildOutput};
 use crate::compiler::shared_units::Reuse;
 use crate::compiler::unit_graph::UnitDep;
 use crate::context::FingerprintMethod;
@@ -816,7 +817,7 @@ impl<'de> Deserialize<'de> for DepFingerprint {
 /// when the filesystem contains stale information (based on mtime currently).
 /// The paths here don't change much between compilations but they're used as
 /// inputs when we probe the filesystem looking at information.
-#[derive(Debug, Serialize, Deserialize, Hash)]
+#[derive(Debug, Clone, Serialize, Deserialize, Hash)]
 pub(super) enum LocalFingerprint {
     /// This is a precalculated fingerprint which has an opaque string we just
     /// hash as usual. This variant is primarily used for rustdoc where we
@@ -1646,57 +1647,8 @@ fn calculate_normal(
     }
     .to_vec();
 
-    let profile_hash = util::hash_u64((
-        &unit.profile,
-        unit.mode,
-        build_runner.bcx.extra_args_for(unit),
-        build_runner.lto[unit],
-        unit.pkg.manifest().lint_rustflags(),
-        if unit.profile.trim_paths.is_none() {
-            None
-        } else {
-            Some(
-                build_runner
-                    .bcx
-                    .gctx
-                    .get_env(super::trim_paths::WS_REMAP_ENV)
-                    .ok()
-                    .filter(|prefix| !prefix.is_empty()),
-            )
-        },
-    ));
-    let mut config = StableHasher::new();
-    let linker = if unit.target.for_host() && !build_runner.bcx.gctx.target_applies_to_host()? {
-        build_runner.compilation.host_linker()
-    } else {
-        build_runner.compilation.target_linker(unit.kind)
-    };
-    if let Some(linker) = linker {
-        linker.hash(&mut config);
-    }
-    if unit.mode.is_doc() && build_runner.bcx.gctx.cli_unstable().rustdoc_map {
-        if let Ok(map) = build_runner.bcx.gctx.doc_extern_map() {
-            map.hash(&mut config);
-        }
-    }
-    if let Some(allow_features) = &build_runner.bcx.gctx.cli_unstable().allow_features {
-        allow_features.hash(&mut config);
-    }
-    // -Zpublic-dependency changes how library units pass dependency privacy
-    // to rustc via `--extern`.
-    (unit.target.is_lib()
-        && build_runner.unit_deps(unit).iter().any(|dep| !dep.public)
-        && super::is_public_dependency_enabled(build_runner, unit))
-    .hash(&mut config);
-    // -Zembed-metadata changes how all units are compiled, and it also changes how we tell
-    // rustc to link to deps using `--extern`. If it changes, we should rebuild everything.
-    build_runner
-        .bcx
-        .target_data
-        .info(unit.kind)
-        .should_embed_metadata()
-        .not()
-        .hash(&mut config);
+    let profile_hash = profile_hash(build_runner, unit);
+    let config = config_hash(build_runner, unit)?;
 
     let compile_kind = unit.kind.fingerprint_hash();
     let mut declared_features = unit.pkg.summary().features().keys().collect::<Vec<_>>();
@@ -1736,13 +1688,149 @@ fn calculate_normal(
         deps,
         local: Mutex::new(local),
         rustflags: extra_flags,
-        config: Hasher::finish(&config),
+        config,
         compile_kind,
         memoized_hash: Mutex::new(None),
         index: build_runner.bcx.unit_to_index[unit],
         fs_status: FsStatus::Stale,
         outputs,
     })
+}
+
+/// The hash of the profile settings in the fingerprint of `unit`
+/// ([`Fingerprint::profile`]).
+fn profile_hash(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> u64 {
+    util::hash_u64((
+        &unit.profile,
+        unit.mode,
+        build_runner.bcx.extra_args_for(unit),
+        build_runner.lto[unit],
+        unit.pkg.manifest().lint_rustflags(),
+        if unit.profile.trim_paths.is_none() {
+            None
+        } else {
+            Some(
+                build_runner
+                    .bcx
+                    .gctx
+                    .get_env(super::trim_paths::WS_REMAP_ENV)
+                    .ok()
+                    .filter(|prefix| !prefix.is_empty()),
+            )
+        },
+    ))
+}
+
+/// The hash of the configuration in the fingerprint of `unit`
+/// ([`Fingerprint::config`]): the linker and flags that change how every unit
+/// is compiled.
+fn config_hash(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<u64> {
+    let mut config = StableHasher::new();
+    let linker = if unit.target.for_host() && !build_runner.bcx.gctx.target_applies_to_host()? {
+        build_runner.compilation.host_linker()
+    } else {
+        build_runner.compilation.target_linker(unit.kind)
+    };
+    if let Some(linker) = linker {
+        linker.hash(&mut config);
+    }
+    if unit.mode.is_doc() && build_runner.bcx.gctx.cli_unstable().rustdoc_map {
+        if let Ok(map) = build_runner.bcx.gctx.doc_extern_map() {
+            map.hash(&mut config);
+        }
+    }
+    if let Some(allow_features) = &build_runner.bcx.gctx.cli_unstable().allow_features {
+        allow_features.hash(&mut config);
+    }
+    // -Zpublic-dependency changes how library units pass dependency privacy
+    // to rustc via `--extern`.
+    (unit.target.is_lib()
+        && build_runner.unit_deps(unit).iter().any(|dep| !dep.public)
+        && super::is_public_dependency_enabled(build_runner, unit))
+    .hash(&mut config);
+    // -Zembed-metadata changes how all units are compiled, and it also changes how we tell
+    // rustc to link to deps using `--extern`. If it changes, we should rebuild everything.
+    build_runner
+        .bcx
+        .target_data
+        .info(unit.kind)
+        .should_embed_metadata()
+        .not()
+        .hash(&mut config);
+    Ok(Hasher::finish(&config))
+}
+
+/// Hashes what goes into the fingerprint of `unit` from the configuration of
+/// this build but not into its `unit_id`: profile extras, the linker and
+/// other [`config_hash`] settings, and `RUSTFLAGS` with path remappings.
+///
+/// Mixed into the `unit_id` of units in the build-dir shared between
+/// workspaces (see `compute_metadata`). Otherwise two workspaces configured
+/// differently would build the same unit directory to different
+/// fingerprints: each rebuilds what the other built, and with fine-grained
+/// locking each waits for the other to exit before it may rebuild a unit
+/// the other holds, so both wait forever (see
+/// [`LockManager::lock_or_reuse`](crate::compiler::locking::LockManager::lock_or_reuse)).
+pub fn unit_settings_hash(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<u64> {
+    let flags = if unit.mode.is_doc() || unit.mode.is_doc_scrape() {
+        &unit.rustdocflags
+    } else {
+        &unit.rustflags
+    };
+    let settings = if unit.mode.is_run_custom_build() {
+        // Its fingerprint has only `RUSTFLAGS` of these, see
+        // `calculate_run_custom_build`.
+        (0, 0)
+    } else {
+        (
+            profile_hash(build_runner, unit),
+            config_hash(build_runner, unit)?,
+        )
+    };
+    Ok(util::hash_u64((settings, flags)))
+}
+
+/// The environment variables (`rerun-if-env-changed`) a build script run
+/// whose fingerprint was last written to `loc` watches, with the values it
+/// ran with. `None` if it never ran there.
+fn watched_env(loc: &Path) -> Option<Vec<(String, Option<String>)>> {
+    let json = fs::read(loc.with_extension("json")).ok()?;
+    let old: Fingerprint = serde_json::from_slice(&json).ok()?;
+    let local = old.local.into_inner().unwrap();
+    Some(
+        local
+            .into_iter()
+            .filter_map(|local| match local {
+                LocalFingerprint::RerunIfEnvChanged { var, val } => Some((var, val)),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
+/// For a build script run whose fingerprint was last written to `loc`: a hash
+/// of the environment variables it watches with the values this build gives
+/// them, if those are not the values it ran with.
+///
+/// `None` if it ran with these values, or never ran there.
+pub fn script_env_mismatch(loc: &Path, env_config: &Arc<HashMap<String, OsString>>) -> Option<u64> {
+    let watched = watched_env(loc)?;
+    let ours = watched
+        .iter()
+        .map(
+            |(var, _)| match LocalFingerprint::from_env(var, env_config) {
+                LocalFingerprint::RerunIfEnvChanged { var, val } => (var, val),
+                _ => unreachable!("`from_env` gives `RerunIfEnvChanged`"),
+            },
+        )
+        .collect::<Vec<_>>();
+    (ours != watched).then(|| util::hash_u64(&ours))
+}
+
+/// A hash of the environment variables a build script run whose fingerprint
+/// is at `loc` watches, with the values it ran with.
+pub fn script_env_hash(loc: &Path) -> u64 {
+    util::hash_u64(watched_env(loc).unwrap_or_default())
 }
 
 /// Calculate a fingerprint for an "execute a build script" unit.  This is an
@@ -1855,11 +1943,12 @@ fn build_script_local_fingerprints(
     unit: &Unit,
 ) -> CargoResult<(
     Box<
-        dyn FnOnce(
+        dyn Fn(
                 &BuildDeps,
                 Option<&dyn Fn() -> CargoResult<String>>,
             ) -> CargoResult<Option<Vec<LocalFingerprint>>>
-            + Send,
+            + Send
+            + Sync,
     >,
     bool,
 )> {
@@ -1871,7 +1960,7 @@ fn build_script_local_fingerprints(
         return Ok((
             Box::new(
                 move |_: &BuildDeps, _: Option<&dyn Fn() -> CargoResult<String>>| {
-                    Ok(Some(vec![fingerprint]))
+                    Ok(Some(vec![fingerprint.clone()]))
                 },
             ),
             true, // this is an overridden build script
@@ -2151,6 +2240,95 @@ pub fn built_elsewhere(
     })
 }
 
+/// Like [`built_elsewhere`], for the run of a build script this Cargo found
+/// dirty: whether another Cargo has run it with the same inputs, given what
+/// the script printed there. Call it with the unit's shared lock still held.
+///
+/// What a script watches is only known from that output, and goes into the
+/// fingerprint after the run. So the check first gives the fingerprint of
+/// `unit` what [`prepare_target`] would give it after the run, and undoes
+/// that when the run cannot be reused.
+///
+/// A run since then can always be reused. The run this Cargo found dirty can
+/// not if a file it watches changed after it, or if a unit it depends on was
+/// built again. This Cargo then waits for those that use that run, which
+/// planned their build before the change, so they do not wait for this one in
+/// turn. Files that are missing or were written during the run make the
+/// script dirty in every build. They do not count: the check is only made
+/// while another Cargo uses the output.
+pub fn script_run_elsewhere(
+    build_runner: &mut BuildRunner<'_, '_>,
+    unit: &Unit,
+) -> CargoResult<impl Fn(&BuildOutput) -> bool + Send + 'static> {
+    let loc = build_runner.files().fingerprint_file_path(unit, "");
+    let fingerprint = calculate(build_runner, unit)?;
+    let (gen_local, _overridden) = build_script_local_fingerprints(build_runner, unit)?;
+    let deps = &build_runner.build_explicit_deps[unit];
+    let output_path = deps.build_script_output.clone();
+    let changed = changed_since(
+        &loc.with_extension("json"),
+        unit.pkg.root(),
+        &deps.rerun_if_changed,
+    );
+    // The mtime of the output is when the script started.
+    let old_run = paths::mtime(&output_path).ok();
+    let dep_timestamps = build_runner
+        .unit_deps(unit)
+        .iter()
+        .map(|dep| build_runner.files().timestamp_file(&dep.unit))
+        .collect::<Vec<_>>();
+    let reusable = move || {
+        let Ok(run) = paths::mtime(&output_path) else {
+            return false;
+        };
+        Some(run) != old_run
+            || !changed
+                && dep_timestamps
+                    .iter()
+                    .all(|dep| !paths::mtime(dep).is_ok_and(|dep| dep > run))
+    };
+    let output_path = build_runner.build_explicit_deps[unit]
+        .build_script_output
+        .clone();
+    Ok(move |output: &BuildOutput| {
+        if !reusable() {
+            return false;
+        }
+        let Ok(new_local) = gen_local(&BuildDeps::new(&output_path, Some(output)), None) else {
+            return false;
+        };
+        let old_local = new_local
+            .map(|new_local| mem::replace(&mut *fingerprint.local.lock().unwrap(), new_local));
+        // Dependencies feed this fingerprint too, so it is only final now.
+        fingerprint.clear_memoized();
+        if fs::read_to_string(&loc)
+            .is_ok_and(|on_disk| on_disk == util::to_hex(fingerprint.hash_u64()))
+        {
+            return true;
+        }
+        if let Some(old_local) = old_local {
+            *fingerprint.local.lock().unwrap() = old_local;
+        }
+        fingerprint.clear_memoized();
+        false
+    })
+}
+
+/// Whether one of the files `paths`, relative to `root`, was modified after
+/// `reference`. Missing files do not count.
+fn changed_since(reference: &Path, root: &Path, paths: &[PathBuf]) -> bool {
+    paths.iter().any(|path| {
+        let stale = find_stale_file(
+            &mut HashMap::default(),
+            &mut HashMap::default(),
+            reference,
+            [(root.join(path), None)],
+            FingerprintMethod::Mtime,
+        );
+        matches!(stale, Some(StaleItem::ChangedFile { .. }))
+    })
+}
+
 /// Writes the short fingerprint hash value to `<loc>`
 /// and logs detailed JSON information to `<loc>.json`.
 fn write_fingerprint(loc: &Path, fingerprint: &Fingerprint) -> CargoResult<()> {
@@ -2160,13 +2338,17 @@ fn write_fingerprint(loc: &Path, fingerprint: &Fingerprint) -> CargoResult<()> {
     // as we can use the full hash.
     let hash = fingerprint.hash_u64();
     let hex = util::to_hex(hash);
-    // When a unit was reused via `built_elsewhere` under a shared lock, its
-    // fingerprint is already written on disk (a real build truncates `loc` via
-    // `clear_fingerprint` under the exclusive lock). Skipping the write avoids
-    // truncating `loc` under a shared lock while another Cargo reads it.
-    if fs::read_to_string(loc).ok().as_deref() == Some(hex.as_str())
+    if fs::read_to_string(loc).is_ok_and(|on_disk| on_disk == hex)
         && loc.with_extension("json").is_file()
     {
+        // Another Cargo built the unit and this one reuses it: do not
+        // truncate a file that others may read right now. (A real build
+        // truncated `loc` in `clear_fingerprint`, with the exclusive lock.)
+        debug!(
+            "fingerprint already written ({:x}) : {}",
+            hash,
+            loc.display()
+        );
         return Ok(());
     }
     debug!("write fingerprint ({:x}) : {}", hash, loc.display());

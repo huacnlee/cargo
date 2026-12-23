@@ -1049,6 +1049,12 @@ fn compute_metadata(
         fingerprint::unit_settings_hash(build_runner, unit)
             .unwrap_or_default()
             .hash(&mut unit_id_hasher);
+        if unit.mode.is_run_custom_build() {
+            // Runs did not take the unit's lock before, so two could write
+            // one `OUT_DIR` at once and leave broken files in it, and in the
+            // units built from it, that look fresh. Never use those again.
+            "locked-build-script-run".hash(&mut unit_id_hasher);
+        }
     }
 
     let c_metadata = UnitHash(Hasher::finish(&c_metadata_hasher));

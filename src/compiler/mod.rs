@@ -241,7 +241,7 @@ fn compile<'gctx>(
         // it while this one waited for its lock.
         let mut reuse_check: Option<Arc<dyn Fn() -> bool + Send + Sync>> = None;
         let mut job = if unit.mode.is_run_custom_build() {
-            custom_build::prepare(build_runner, unit)?
+            custom_build::prepare(build_runner, unit, lock.as_ref())?
         } else if unit.mode.is_doc_test() {
             // We run these targets later, so this is just a no-op for now.
             Job::new_fresh()
@@ -344,8 +344,10 @@ fn compile<'gctx>(
 
         // If -Zfine-grain-locking is enabled, we wrap the job with an upgrade to exclusive
         // lock before starting, then downgrade to a shared lock after the job is finished.
-        // Build script runs keep the fork's behavior and are not wrapped:
-        // wrapping them deadlocks parallel builds sharing a build dir.
+        // Build script runs are not wrapped here: those in the shared
+        // build-dir take the lock in `custom_build::prepare`, which knows how
+        // to reuse a run, and wrapping the others, which cannot be reused,
+        // deadlocks parallel builds sharing a build dir.
         if build_runner.bcx.gctx.cli_unstable().fine_grain_locking
             && job.freshness().is_dirty()
             && !unit.mode.is_run_custom_build()

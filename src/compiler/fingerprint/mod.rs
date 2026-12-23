@@ -389,6 +389,7 @@ use std::fs;
 use std::fs::File;
 use std::hash::{self, Hash, Hasher};
 use std::io::{self};
+use std::mem;
 use std::ops::Not;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -412,7 +413,7 @@ use super::Job;
 use super::Unit;
 use super::UnitIndex;
 use super::Work;
-use super::custom_build::BuildDeps;
+use super::custom_build::{BuildDeps, BuildOutput};
 use crate::compiler::shared_units::Reuse;
 use crate::compiler::unit_graph::UnitDep;
 use crate::context::FingerprintMethod;
@@ -814,7 +815,7 @@ impl<'de> Deserialize<'de> for DepFingerprint {
 /// when the filesystem contains stale information (based on mtime currently).
 /// The paths here don't change much between compilations but they're used as
 /// inputs when we probe the filesystem looking at information.
-#[derive(Debug, Serialize, Deserialize, Hash)]
+#[derive(Debug, Clone, Serialize, Deserialize, Hash)]
 pub(super) enum LocalFingerprint {
     /// This is a precalculated fingerprint which has an opaque string we just
     /// hash as usual. This variant is primarily used for rustdoc where we
@@ -1961,11 +1962,12 @@ fn build_script_local_fingerprints(
     unit: &Unit,
 ) -> CargoResult<(
     Box<
-        dyn FnOnce(
+        dyn Fn(
                 &BuildDeps,
                 Option<&dyn Fn() -> CargoResult<String>>,
             ) -> CargoResult<Option<Vec<LocalFingerprint>>>
-            + Send,
+            + Send
+            + Sync,
     >,
     bool,
 )> {
@@ -1977,7 +1979,7 @@ fn build_script_local_fingerprints(
         return Ok((
             Box::new(
                 move |_: &BuildDeps, _: Option<&dyn Fn() -> CargoResult<String>>| {
-                    Ok(Some(vec![fingerprint]))
+                    Ok(Some(vec![fingerprint.clone()]))
                 },
             ),
             true, // this is an overridden build script
@@ -2141,6 +2143,95 @@ pub fn built_elsewhere(
     })
 }
 
+/// Like [`built_elsewhere`], for the run of a build script this Cargo found
+/// dirty: whether another Cargo has run it with the same inputs, given what
+/// the script printed there. Call it with the unit's shared lock still held.
+///
+/// What a script watches is only known from that output, and goes into the
+/// fingerprint after the run. So the check first gives the fingerprint of
+/// `unit` what [`prepare_target`] would give it after the run, and undoes
+/// that when the run cannot be reused.
+///
+/// A run since then can always be reused. The run this Cargo found dirty can
+/// not if a file it watches changed after it, or if a unit it depends on was
+/// built again. This Cargo then waits for those that use that run, which
+/// planned their build before the change, so they do not wait for this one in
+/// turn. Files that are missing or were written during the run make the
+/// script dirty in every build. They do not count: the check is only made
+/// while another Cargo uses the output.
+pub fn script_run_elsewhere(
+    build_runner: &mut BuildRunner<'_, '_>,
+    unit: &Unit,
+) -> CargoResult<impl Fn(&BuildOutput) -> bool + Send + 'static> {
+    let loc = build_runner.files().fingerprint_file_path(unit, "");
+    let fingerprint = calculate(build_runner, unit)?;
+    let (gen_local, _overridden) = build_script_local_fingerprints(build_runner, unit)?;
+    let deps = &build_runner.build_explicit_deps[unit];
+    let output_path = deps.build_script_output.clone();
+    let changed = changed_since(
+        &loc.with_extension("json"),
+        unit.pkg.root(),
+        &deps.rerun_if_changed,
+    );
+    // The mtime of the output is when the script started.
+    let old_run = paths::mtime(&output_path).ok();
+    let dep_timestamps = build_runner
+        .unit_deps(unit)
+        .iter()
+        .map(|dep| build_runner.files().timestamp_file(&dep.unit))
+        .collect::<Vec<_>>();
+    let reusable = move || {
+        let Ok(run) = paths::mtime(&output_path) else {
+            return false;
+        };
+        Some(run) != old_run
+            || !changed
+                && dep_timestamps
+                    .iter()
+                    .all(|dep| !paths::mtime(dep).is_ok_and(|dep| dep > run))
+    };
+    let output_path = build_runner.build_explicit_deps[unit]
+        .build_script_output
+        .clone();
+    Ok(move |output: &BuildOutput| {
+        if !reusable() {
+            return false;
+        }
+        let Ok(new_local) = gen_local(&BuildDeps::new(&output_path, Some(output)), None) else {
+            return false;
+        };
+        let old_local = new_local
+            .map(|new_local| mem::replace(&mut *fingerprint.local.lock().unwrap(), new_local));
+        // Dependencies feed this fingerprint too, so it is only final now.
+        fingerprint.clear_memoized();
+        if fs::read_to_string(&loc)
+            .is_ok_and(|on_disk| on_disk == util::to_hex(fingerprint.hash_u64()))
+        {
+            return true;
+        }
+        if let Some(old_local) = old_local {
+            *fingerprint.local.lock().unwrap() = old_local;
+        }
+        fingerprint.clear_memoized();
+        false
+    })
+}
+
+/// Whether one of the files `paths`, relative to `root`, was modified after
+/// `reference`. Missing files do not count.
+fn changed_since(reference: &Path, root: &Path, paths: &[PathBuf]) -> bool {
+    paths.iter().any(|path| {
+        let stale = find_stale_file(
+            &mut HashMap::default(),
+            &mut HashMap::default(),
+            reference,
+            [(root.join(path), None)],
+            FingerprintMethod::Mtime,
+        );
+        matches!(stale, Some(StaleItem::ChangedFile { .. }))
+    })
+}
+
 /// Writes the short fingerprint hash value to `<loc>`
 /// and logs detailed JSON information to `<loc>.json`.
 fn write_fingerprint(loc: &Path, fingerprint: &Fingerprint) -> CargoResult<()> {
@@ -2149,6 +2240,16 @@ fn write_fingerprint(loc: &Path, fingerprint: &Fingerprint) -> CargoResult<()> {
     // This is mostly so outside tools can reliably find out what rust version this file is for,
     // as we can use the full hash.
     let hash = fingerprint.hash_u64();
+    if fs::read_to_string(loc).is_ok_and(|on_disk| on_disk == util::to_hex(hash)) {
+        // Another Cargo built the unit and this one reuses it: do not
+        // truncate a file that others may read right now.
+        debug!(
+            "fingerprint already written ({:x}) : {}",
+            hash,
+            loc.display()
+        );
+        return Ok(());
+    }
     debug!("write fingerprint ({:x}) : {}", hash, loc.display());
     paths::write(loc, util::to_hex(hash).as_bytes())?;
 

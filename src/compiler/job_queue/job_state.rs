@@ -180,6 +180,10 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
         self.lock_manager.downgrade_to_shared(lock)
     }
 
+    pub fn unlock(&self, lock: &LockKey) -> CargoResult<()> {
+        self.lock_manager.unlock(lock)
+    }
+
     pub fn on_section_timing_emitted(&self, section: SectionTiming) {
         self.messages.push(Message::SectionTiming(self.id, section));
     }

@@ -31,6 +31,7 @@
 //! [`CompileMode::RunCustomBuild`]: crate::compiler::CompileMode::RunCustomBuild
 //! [instructions]: https://doc.rust-lang.org/cargo/reference/build-scripts.html#outputs-of-the-build-script
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
@@ -49,6 +50,7 @@ use crate::compiler::CompileMode;
 use crate::compiler::artifact;
 use crate::compiler::build_runner::UnitHash;
 use crate::compiler::job_queue::JobState;
+use crate::compiler::locking::LockKey;
 use crate::util::errors::CargoResult;
 use crate::util::internal;
 use crate::util::machine_message::{self, Message};
@@ -280,8 +282,14 @@ impl LinkArgTarget {
 }
 
 /// Prepares a `Work` that executes the target as a custom build script.
+///
+/// `lock` is the unit's lock, held shared, with `-Zfine-grain-locking`.
 #[tracing::instrument(skip_all)]
-pub fn prepare(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Job> {
+pub fn prepare(
+    build_runner: &mut BuildRunner<'_, '_>,
+    unit: &Unit,
+    lock: Option<&LockKey>,
+) -> CargoResult<Job> {
     let metadata = build_runner.get_run_build_script_metadata(unit);
     if build_runner
         .build_script_outputs
@@ -292,7 +300,7 @@ pub fn prepare(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResu
         // The output is already set, thus the build script is overridden.
         fingerprint::prepare_target(build_runner, unit, false)
     } else {
-        build_work(build_runner, unit)
+        build_work(build_runner, unit, lock)
     }
 }
 
@@ -331,7 +339,11 @@ fn emit_build_output(
 /// * Create the output dir (`OUT_DIR`) for the build script output.
 /// * Determine if the build script needs a re-run.
 /// * Run the build script and store its output.
-fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<Job> {
+fn build_work(
+    build_runner: &mut BuildRunner<'_, '_>,
+    unit: &Unit,
+    lock: Option<&LockKey>,
+) -> CargoResult<Job> {
     assert!(unit.mode.is_run_custom_build());
     let bcx = &build_runner.bcx;
     let dependencies = build_runner.unit_deps(unit);
@@ -758,12 +770,92 @@ fn build_work(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResul
     });
 
     let mut job = fingerprint::prepare_target(build_runner, unit, false)?;
-    if job.freshness().is_dirty() {
-        job.before(dirty);
-    } else {
+    if !job.freshness().is_dirty() {
         job.before(fresh);
+        return Ok(job);
+    }
+    match lock {
+        Some(lock) if build_runner.files().is_shared_unit(unit) => {
+            job.before(run_or_reuse(build_runner, unit, lock, dirty)?);
+            job.after(super::downgrade_lock_to_shared(lock.clone()));
+        }
+        _ => job.before(dirty),
     }
     Ok(job)
+}
+
+/// Wraps `run`, which runs the dirty build script `unit` in the build-dir
+/// shared between workspaces, so that no other Cargo runs it, or reads its
+/// `OUT_DIR`, at the same time.
+///
+/// If another Cargo runs it first, its output is reused, as for other shared
+/// units; see [`LockManager::lock_or_reuse`].
+///
+/// [`LockManager::lock_or_reuse`]: super::locking::LockManager::lock_or_reuse
+fn run_or_reuse(
+    build_runner: &mut BuildRunner<'_, '_>,
+    unit: &Unit,
+    lock: &LockKey,
+    run: Work,
+) -> CargoResult<Work> {
+    let run_elsewhere = fingerprint::script_run_elsewhere(build_runner, unit)?;
+    // Taken again, exclusively, right before the script runs. Waiting for
+    // that with the shared lock held would block other Cargos.
+    build_runner.lock_manager.unlock(lock)?;
+
+    let lock = lock.clone();
+    let fingerprint = build_runner.files().fingerprint_file_path(unit, "");
+    let id = unit.pkg.package_id();
+    let metadata_hash = build_runner.get_run_build_script_metadata(unit);
+    let build_script_outputs = Arc::clone(&build_runner.build_script_outputs);
+    let json_messages = build_runner.bcx.build_config.emit_json();
+    let run_files = BuildScriptRunFiles::for_unit(build_runner, unit);
+    let script_out_dir = build_runner.files().out_dir(unit);
+    let library_name = unit.pkg.library().map(|t| t.crate_name());
+    let pkg_descr = unit.pkg.to_string();
+    let nightly_features_allowed = build_runner.bcx.gctx.nightly_features_allowed;
+    let targets = unit.pkg.targets().to_vec();
+    let msrv = unit.pkg.rust_version().cloned();
+
+    Ok(Work::new(move |state| {
+        let reused = RefCell::new(None);
+        let built_elsewhere = || {
+            let run_out_dir = paths::read_bytes(&run_files.root_output)
+                .and_then(|bytes| paths::bytes2path(&bytes))
+                .unwrap_or_else(|_| script_out_dir.clone());
+            let output = BuildOutput::parse_file(
+                &run_files.stdout,
+                library_name.clone(),
+                &pkg_descr,
+                &run_out_dir,
+                &script_out_dir,
+                nightly_features_allowed,
+                &targets,
+                &msrv,
+            );
+            let output = output.ok().filter(|output| run_elsewhere(output));
+            reused.replace(output);
+            reused.borrow().is_some()
+        };
+        if state.lock_or_reuse(&lock, &built_elsewhere)? {
+            fingerprint::clear_fingerprint(&fingerprint)?;
+            let result = run.call(state);
+            if result.is_err() {
+                // Let a Cargo that waits for this run try it itself.
+                state.unlock(&lock)?;
+            }
+            return result;
+        }
+        let output = reused.take().expect("reused what was built elsewhere");
+        if json_messages {
+            emit_build_output(state, &output, &script_out_dir, id)?;
+        }
+        build_script_outputs
+            .lock()
+            .unwrap()
+            .insert(id, metadata_hash, output);
+        Ok(())
+    }))
 }
 
 /// When a build script run fails, store only log messages, and nuke other

@@ -370,6 +370,9 @@ jobs:
         cd target
         curl -sSLO https://raw.githubusercontent.com/rust-lang/rust/master/src/tools/linkchecker/linkcheck.sh
         sh linkcheck.sh --all --path ../doc/book cargo
+      env:
+        # The script downloads from the GitHub API, which limits anonymous calls.
+        GITHUB_TOKEN: ${{ github.token }}
 
   msrv:
     runs-on: ubuntu-latest

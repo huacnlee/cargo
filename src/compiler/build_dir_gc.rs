@@ -370,9 +370,10 @@ fn run_inner(build_runner: &BuildRunner<'_, '_>, build_start: SystemTime) -> Car
     Ok(())
 }
 
-/// Removes the records of unit variants (see `shared_units`) no build has read
-/// for `max_unused`. Each is a few hundred bytes, and losing one while its
-/// units are in use rebuilds them, so they are kept longer than units.
+/// Removes the records of unit variants (see `shared_units`), and the lock
+/// files of claims on them, that no build has used for `max_unused`. Each is a
+/// few hundred bytes, and losing a record while its units are in use rebuilds
+/// them, so they are kept longer than units.
 fn collect_variants(root: &Path, max_unused: Duration) -> CargoResult<()> {
     let Ok(entries) = fs::read_dir(root.join(VARIANTS_DIR)) else {
         return Ok(());

@@ -205,12 +205,12 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
         target: HashMap<CompileTarget, Layout>,
     ) -> CargoResult<CompilationFiles<'a, 'gctx>> {
         let mut metas = HashMap::default();
-        let shared = |kind: CompileKind| match kind {
-            CompileKind::Host => host.shared_build_dir(),
-            CompileKind::Target(target_kind) => target[&target_kind].shared_build_dir(),
+        let layouts = |kind: CompileKind| match kind {
+            CompileKind::Host => &host,
+            CompileKind::Target(target_kind) => &target[&target_kind],
         };
         for unit in &build_runner.bcx.roots {
-            metadata_of(unit, build_runner, &shared, &mut metas);
+            metadata_of(unit, build_runner, &layouts, &mut metas);
         }
         let outputs = metas
             .keys()
@@ -845,8 +845,8 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
     }
 }
 
-/// The build-dir shared between workspaces for each kind, if there is one.
-type SharedBuildDirs<'l> = dyn Fn(CompileKind) -> Option<&'l BuildDirLayout> + 'l;
+/// The layout for each kind.
+type Layouts<'l> = dyn Fn(CompileKind) -> &'l Layout + 'l;
 
 /// Gets the metadata hash for the given [`Unit`].
 ///
@@ -856,14 +856,14 @@ type SharedBuildDirs<'l> = dyn Fn(CompileKind) -> Option<&'l BuildDirLayout> + '
 fn metadata_of<'a>(
     unit: &Unit,
     build_runner: &BuildRunner<'_, '_>,
-    shared: &SharedBuildDirs<'_>,
+    layouts: &Layouts<'_>,
     metas: &'a mut HashMap<Unit, Metadata>,
 ) -> &'a Metadata {
     if !metas.contains_key(unit) {
-        let meta = compute_metadata(unit, build_runner, shared, metas);
+        let meta = compute_metadata(unit, build_runner, layouts, metas);
         metas.insert(unit.clone(), meta);
         for dep in build_runner.unit_deps(unit) {
-            metadata_of(&dep.unit, build_runner, shared, metas);
+            metadata_of(&dep.unit, build_runner, layouts, metas);
         }
     }
     &metas[unit]
@@ -873,14 +873,14 @@ fn metadata_of<'a>(
 fn compute_metadata(
     unit: &Unit,
     build_runner: &BuildRunner<'_, '_>,
-    shared: &SharedBuildDirs<'_>,
+    layouts: &Layouts<'_>,
     metas: &mut HashMap<Unit, Metadata>,
 ) -> Metadata {
     let bcx = &build_runner.bcx;
     let deps_metadata = build_runner
         .unit_deps(unit)
         .iter()
-        .map(|dep| *metadata_of(&dep.unit, build_runner, shared, metas))
+        .map(|dep| *metadata_of(&dep.unit, build_runner, layouts, metas))
         .collect::<Vec<_>>();
     let c_extra_filename = use_extra_filename(bcx, unit);
     let pkg_dir = use_pkg_dir(unit);
@@ -1041,20 +1041,21 @@ fn compute_metadata(
     let shared_build_dir = if unit.pkg.package_id().source_id().is_path() {
         None
     } else {
-        shared(unit.kind)
+        layouts(unit.kind).shared_build_dir()
     };
-    if shared_build_dir.is_some() {
-        // Settings that otherwise only go into the fingerprint: workspaces
-        // configured differently must not build the same unit directory.
+    if shared_build_dir.is_some() || content_hash.is_some() {
+        // Settings that otherwise only go into the fingerprint: workspaces,
+        // or worktrees, configured differently must not build the same unit
+        // directory.
         fingerprint::unit_settings_hash(build_runner, unit)
             .unwrap_or_default()
             .hash(&mut unit_id_hasher);
-        if unit.mode.is_run_custom_build() {
-            // Runs did not take the unit's lock before, so two could write
-            // one `OUT_DIR` at once and leave broken files in it, and in the
-            // units built from it, that look fresh. Never use those again.
-            "locked-build-script-run".hash(&mut unit_id_hasher);
-        }
+    }
+    if shared_build_dir.is_some() && unit.mode.is_run_custom_build() {
+        // Runs did not take the unit's lock before, so two could write
+        // one `OUT_DIR` at once and leave broken files in it, and in the
+        // units built from it, that look fresh. Never use those again.
+        "locked-build-script-run".hash(&mut unit_id_hasher);
     }
 
     let c_metadata = UnitHash(Hasher::finish(&c_metadata_hasher));
@@ -1062,7 +1063,12 @@ fn compute_metadata(
     if let Some(shared_units) = &build_runner.shared_units
         && content_hash.is_some()
     {
-        unit_id = shared_units.variant_id(unit, unit_id);
+        let build_dir = layouts(unit.kind).build_dir();
+        unit_id = shared_units.variant_id(unit, unit_id, &|id| {
+            // The fingerprint is empty while the unit is not built.
+            let loc = fingerprint_loc(unit, build_dir, id);
+            loc.metadata().is_ok_and(|m| m.len() > 0)
+        });
     }
     if let Some(layout) = shared_build_dir
         && unit.mode.is_run_custom_build()
@@ -1101,18 +1107,23 @@ fn script_env_variant_id(
     let Ok(env_config) = build_runner.bcx.gctx.env_config() else {
         return id;
     };
-    let name = fingerprint_file_name(unit, "");
     // Each step goes to the unit run with the values this build gives the
     // variables the previous one watches, until one ran with them or has not
     // run yet.
     loop {
-        let pkg_dir = format!("{}/{}", unit.pkg.package_id().name(), id);
-        let loc = layout.fingerprint(&pkg_dir).join(&name);
+        let loc = fingerprint_loc(unit, layout, id);
         let Some(ours) = fingerprint::script_env_mismatch(&loc, env_config) else {
             return id;
         };
         id = UnitHash(util::hash_u64((id, ours)));
     }
+}
+
+/// The fingerprint file of `unit` if its `unit_id` is `id`.
+fn fingerprint_loc(unit: &Unit, layout: &BuildDirLayout, id: UnitHash) -> PathBuf {
+    let pkg_dir = format!("{}/{}", unit.pkg.package_id().name(), id);
+    let name = fingerprint_file_name(unit, "");
+    layout.fingerprint(&pkg_dir).join(name)
 }
 
 /// The name of the fingerprint file of `unit` in its fingerprint directory.

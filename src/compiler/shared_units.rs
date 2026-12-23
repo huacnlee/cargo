@@ -37,6 +37,12 @@
 //!   content, or itself, into the hash. So the variants live side by side,
 //!   with those of every unit that depends on them, and checkouts that differ
 //!   do not rebuild each other's. The same goes for `bound` crates.
+//! * Until a script has run, nothing tells whether another checkout can use
+//!   its run. So the first Cargo to plan a run claims it, and a checkout that
+//!   plans it while that Cargo is still running gets a variant of its own (see
+//!   [`SharedUnits::claim`]). If both ran it in one directory, each would find
+//!   the crates the other built older than the script run they depend on, and
+//!   wait for the other to exit to build them again.
 //!
 //! Units of `rustdoc` keep the checkout in their hash: their output may
 //! depend on the checkout in ways Cargo does not see.
@@ -44,11 +50,11 @@
 
 use std::collections::hash_map::Entry;
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, TryLockError};
 use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Context as _;
 use cargo_util::paths;
@@ -57,8 +63,10 @@ use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 use crate::compiler::fingerprint::{self, LocalFingerprint};
+use crate::compiler::locking::is_current_lock;
 use crate::compiler::{BuildContext, CompileMode, Unit, UnitHash};
 use crate::util::GlobalContext;
+use crate::util::flock;
 use crate::util::{CargoResult, StableHasher, short_hash};
 use crate::workspace::{Package, PackageId, Target};
 use cargo_util::collections::{HashMap, HashSet};
@@ -364,6 +372,8 @@ pub struct SharedUnits {
     variants_dir: PathBuf,
     env_config: Arc<HashMap<String, OsString>>,
     targets: HashMap<(PackageId, Target), UnitContent>,
+    /// Locks on the build script runs this Cargo claimed, see [`Self::claim`].
+    claims: Mutex<HashMap<PathBuf, fs::File>>,
 }
 
 impl SharedUnits {
@@ -421,6 +431,7 @@ impl SharedUnits {
             variants_dir,
             env_config: Arc::clone(gctx.env_config()?),
             targets,
+            claims: Mutex::new(HashMap::default()),
         }))
     }
 
@@ -443,38 +454,121 @@ impl SharedUnits {
     }
 
     /// The `unit_id` of this checkout's variant of a content-keyed unit, given
-    /// the hash `id` of everything else it depends on.
-    pub fn variant_id(&self, unit: &Unit, mut id: UnitHash) -> UnitHash {
+    /// the hash `id` of everything else it depends on. `ran` tells whether the
+    /// build script run with a given `unit_id` has completed.
+    pub fn variant_id(
+        &self,
+        unit: &Unit,
+        mut id: UnitHash,
+        ran: &dyn Fn(UnitHash) -> bool,
+    ) -> UnitHash {
+        // An overridden script does not run.
+        let is_run = unit.mode.is_run_custom_build()
+            && !(unit.pkg.manifest().links()).is_some_and(|l| unit.links_overrides.contains_key(l));
         loop {
             let path = self.variant_path(id);
-            let Some(variant) = Variant::read(&path) else {
-                return id;
-            };
-            // Keeps it from being collected, see `build_dir_gc`.
-            let _ = filetime::set_file_mtime(&path, FileTime::now());
-            let ours = match &variant.inputs {
-                Some(inputs) => {
-                    let ours = hash_inputs(
-                        unit.pkg.root(),
-                        &inputs.files,
-                        &inputs.env,
-                        &self.env_config,
-                    );
-                    if ours == Some(inputs.hash) {
-                        return id;
-                    }
-                    ours
+            let own = mix(id, &self.checkout);
+            let variant = Variant::read(&path);
+            // Stay with a run this checkout made because another one had
+            // claimed `id`: moving to `id` now would build everything that
+            // depends on it again.
+            if is_run
+                && ran(own)
+                && !(variant.as_ref()).is_some_and(|v| v.checkout == self.checkout && ran(id))
+            {
+                let path = self.variant_path(own);
+                if Variant::read(&path)
+                    .is_some_and(|v| self.is_ours(&v, self.inputs_hash(unit, &v)))
+                {
+                    let _ = filetime::set_file_mtime(&path, FileTime::now());
+                    return own;
                 }
-                None if variant.checkout == self.checkout => return id,
-                None => None,
-            };
-            let mut hasher = StableHasher::new();
-            id.hash(&mut hasher);
-            match ours {
-                Some(ours) => ours.hash(&mut hasher),
-                None => self.checkout.hash(&mut hasher),
             }
-            id = UnitHash::new(Hasher::finish(&hasher));
+            if let Some(variant) = &variant {
+                // Keeps it from being collected, see `build_dir_gc`.
+                let _ = filetime::set_file_mtime(&path, FileTime::now());
+                let ours = self.inputs_hash(unit, variant);
+                if !self.is_ours(variant, ours) {
+                    id = match ours {
+                        Some(ours) => mix(id, ours),
+                        None => own,
+                    };
+                    continue;
+                }
+            }
+            if !is_run || (variant.is_some() && ran(id)) {
+                return id;
+            }
+            if !self.claim(&path) {
+                id = own;
+                continue;
+            }
+            // The last claimant may have run it since.
+            let unchanged =
+                Variant::read(&path).is_none_or(|v| self.is_ours(&v, self.inputs_hash(unit, &v)));
+            if unchanged {
+                return id;
+            }
+        }
+    }
+
+    /// The hash this checkout gives the inputs of `variant`, if they tell
+    /// whether it may use it.
+    fn inputs_hash(&self, unit: &Unit, variant: &Variant) -> Option<u64> {
+        let inputs = variant.inputs.as_ref()?;
+        hash_inputs(
+            unit.pkg.root(),
+            &inputs.files,
+            &inputs.env,
+            &self.env_config,
+        )
+    }
+
+    /// Whether this checkout, which gives the inputs of `variant` the hash
+    /// `ours`, may use it.
+    fn is_ours(&self, variant: &Variant, ours: Option<u64>) -> bool {
+        match &variant.inputs {
+            Some(inputs) => ours == Some(inputs.hash),
+            None => variant.checkout == self.checkout,
+        }
+    }
+
+    /// Claims the build script run whose variant is recorded at `path`, until
+    /// this build ends. `false` if another Cargo has claimed it.
+    ///
+    /// The claim is a file lock, so that of a Cargo that was killed or whose
+    /// script failed does not outlive it.
+    fn claim(&self, path: &Path) -> bool {
+        let path = path.with_extension("lock");
+        let mut claims = self.claims.lock().unwrap();
+        if claims.contains_key(&path) {
+            return true;
+        }
+        let _ = paths::create_dir_all(&self.variants_dir);
+        loop {
+            // Without the file, or locks, every Cargo uses the run.
+            let Ok(file) = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+            else {
+                return true;
+            };
+            match flock::try_lock_exclusive(&file) {
+                // `build_dir_gc` removes files that were not used for long.
+                Ok(()) if !is_current_lock(&file, &path) => continue,
+                Ok(()) => {
+                    let _ = filetime::set_file_mtime(&path, FileTime::now());
+                    claims.insert(path, file);
+                    return true;
+                }
+                Err(TryLockError::WouldBlock) => {
+                    debug!("{} is claimed by another Cargo", path.display());
+                    return false;
+                }
+                Err(TryLockError::Error(_)) => return true,
+            }
         }
     }
 
@@ -573,6 +667,13 @@ impl SharedUnits {
             env_config: Arc::clone(&self.env_config),
         })
     }
+}
+
+fn mix(id: UnitHash, with: impl Hash) -> UnitHash {
+    let mut hasher = StableHasher::new();
+    id.hash(&mut hasher);
+    with.hash(&mut hasher);
+    UnitHash::new(Hasher::finish(&hasher))
 }
 
 /// The root of the Git checkout `ws_root` is in, or `ws_root` itself. A build

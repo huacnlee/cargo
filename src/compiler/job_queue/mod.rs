@@ -398,6 +398,8 @@ enum Message {
     PeakMemory(JobId, u64),
     UnusedExterns(JobId, std::collections::BTreeSet<InternedString>),
     ObjectStorageOutput(String),
+    /// A job waits for another Cargo, see `JobState::blocking`.
+    Blocking(String),
 }
 
 impl<'gctx> JobQueue<'gctx> {
@@ -776,6 +778,13 @@ impl<'gctx> DrainState<'gctx> {
             }
             Message::ObjectStorageOutput(hash) => {
                 self.object_storage_outputs.insert(hash);
+            }
+            Message::Blocking(what) => {
+                build_runner.bcx.gctx.shell().status_with_color(
+                    "Blocking",
+                    what,
+                    &crate::util::style::NOTE,
+                )?;
             }
         }
 

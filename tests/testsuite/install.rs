@@ -522,24 +522,101 @@ fn relative_install_location_without_trailing_slash() {
     let mut cmd = cargo_process("install --path .");
     cmd.cwd(p.root());
     cmd.with_stderr_data(str![[r#"
-[WARNING] the `install.root` value `t1` defined in [ROOT]/.cargo/config.toml without a trailing slash is deprecated
- |
- = [NOTE] a future version of Cargo will treat it as relative to the configuration directory
- = [HELP] add a trailing slash (`t1/`) to adopt the correct behavior and silence this warning
- = [NOTE] see more at https://doc.rust-lang.org/cargo/reference/config.html#config-relative-paths
 [INSTALLING] foo v0.0.1 ([ROOT]/foo)
 [COMPILING] foo v0.0.1 ([ROOT]/foo)
 [FINISHED] `release` profile [optimized] target(s) in [ELAPSED]s
-[INSTALLING] [ROOT]/foo/t1/bin/foo[EXE]
+[INSTALLING] [ROOT]/t1/bin/foo[EXE]
 [INSTALLED] package `foo v0.0.1 ([ROOT]/foo)` (executable `foo[EXE]`)
-[WARNING] be sure to add `[ROOT]/foo/t1/bin` to your PATH to be able to run the installed binaries
+[WARNING] be sure to add `[ROOT]/t1/bin` to your PATH to be able to run the installed binaries
 
 "#]])
         .run();
 
-    // NOTE: the install location is relative to the CWD, not the config file
+    assert_has_installed_exe(&root_t1, "foo");
+    assert_has_not_installed_exe(&project_t1, "foo");
+
+    cargo_process("uninstall foo").cwd(p.root()).run();
     assert_has_not_installed_exe(&root_t1, "foo");
-    assert_has_installed_exe(&project_t1, "foo");
+}
+
+#[cargo_test]
+fn install_path_with_unavailable() {
+    Package::new("bar", "0.1.0").publish();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+                [package]
+                name = "foo"
+                version = "0.0.1"
+                edition = "2015"
+
+                [dependencies]
+                bar = "0.1"
+
+                [lints.cargo]
+                default = "allow"
+            "#,
+        )
+        .file("src/main.rs", "fn main() {}")
+        .build();
+    p.cargo("generate-lockfile").run();
+
+    // Flush the existing index cache and make the locked version unavailable
+    cargo_test_support::registry::registry_path()
+        .join("3/b/bar")
+        .rm_rf();
+    Package::new("bar", "0.1.0")
+        .availability(Package::UNAVAILABLE)
+        .publish();
+    Package::new("bar", "0.1.1").publish();
+    paths::cargo_home().join("registry/index").rm_rf();
+
+    p.cargo("install --path .")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[INSTALLING] foo v0.0.1 ([ROOT]/foo)
+[UPDATING] `dummy-registry` index
+[ERROR] failed to select a version for the requirement `bar = "^0.1"` (locked to 0.1.0)
+  version 0.1.0 is unavailable
+location searched: `dummy-registry` index (which is replacing registry `crates-io`)
+required by package `foo v0.0.1 ([ROOT]/foo)`
+[NOTE] for more information about bar 0.1.0, visit https://crates.io/crates/bar/0.1.0
+[HELP] to select a different version, run `cargo update bar@0.1.0`
+[HELP] alternatively, change the requirement in Cargo.toml
+
+"#]])
+        .run();
+
+    p.cargo("update bar@0.1.0")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[LOCKING] 1 package to highest compatible version
+[UPDATING] bar v0.1.0 -> v0.1.1
+
+"#]])
+        .run();
+    p.cargo("install --path .")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_stderr_data(str![[r#"
+[INSTALLING] foo v0.0.1 ([ROOT]/foo)
+[UPDATING] `dummy-registry` index
+[DOWNLOADING] crates ...
+[DOWNLOADED] bar v0.1.1 (registry `dummy-registry`)
+[COMPILING] bar v0.1.1
+[COMPILING] foo v0.0.1 ([ROOT]/foo)
+[FINISHED] `release` profile [optimized] target(s) in [ELAPSED]s
+[INSTALLING] [ROOT]/home/.cargo/bin/foo[EXE]
+[INSTALLED] package `foo v0.0.1 ([ROOT]/foo)` (executable `foo[EXE]`)
+[WARNING] be sure to add `[ROOT]/home/.cargo/bin` to your PATH to be able to run the installed binaries
+
+"#]])
+        .run();
 }
 
 #[cargo_test]
@@ -634,21 +711,17 @@ fn relative_install_location_with_path_set() {
     cmd.cwd(p.root());
     cmd.env("PATH", new_path);
     cmd.with_stderr_data(str![[r#"
-[WARNING] the `install.root` value `t1` defined in [ROOT]/.cargo/config.toml without a trailing slash is deprecated
- |
- = [NOTE] a future version of Cargo will treat it as relative to the configuration directory
- = [HELP] add a trailing slash (`t1/`) to adopt the correct behavior and silence this warning
- = [NOTE] see more at https://doc.rust-lang.org/cargo/reference/config.html#config-relative-paths
 [INSTALLING] foo v0.0.1 ([ROOT]/foo)
 [COMPILING] foo v0.0.1 ([ROOT]/foo)
 [FINISHED] `release` profile [optimized] target(s) in [ELAPSED]s
-[INSTALLING] [ROOT]/foo/t1/bin/foo[EXE]
+[INSTALLING] [ROOT]/t1/bin/foo[EXE]
 [INSTALLED] package `foo v0.0.1 ([ROOT]/foo)` (executable `foo[EXE]`)
+[WARNING] be sure to add `[ROOT]/t1/bin` to your PATH to be able to run the installed binaries
 
 "#]])
         .run();
 
-    assert_has_installed_exe(&project_t1, "foo");
+    assert_has_not_installed_exe(&project_t1, "foo");
 }
 
 #[cargo_test]
@@ -2454,7 +2527,8 @@ fn install_yanked_cargo_package() {
         .with_status(101)
         .with_stderr_data(str![[r#"
 [UPDATING] `dummy-registry` index
-[ERROR] cannot install package `baz`, it has been yanked from registry `crates-io`
+[ERROR] failed to install `baz` from registry `crates-io`, no version could satisfy the requirement `"=0.0.1"`
+         yanked v0.0.1
 
 "#]])
         .run();
@@ -2467,7 +2541,8 @@ fn install_yanked_only_with_caret_req() {
         .with_status(101)
         .with_stderr_data(str![[r#"
 [UPDATING] `dummy-registry` index
-[ERROR] cannot install package `baz`, it has been yanked from registry `crates-io`
+[ERROR] failed to install `baz` from registry `crates-io`, no version could satisfy the requirement `"^2"`
+         yanked v2.0.0
 
 "#]])
         .run();
@@ -2480,7 +2555,138 @@ fn install_yanked_only_without_version() {
         .with_status(101)
         .with_stderr_data(str![[r#"
 [UPDATING] `dummy-registry` index
-[ERROR] cannot install package `baz`, it has been yanked from registry `crates-io`
+[ERROR] failed to install `baz` from registry `crates-io`, no version could satisfy the requirement `"*"`
+         yanked v0.0.1
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn install_multiple_yanked_only_without_version() {
+    Package::new("baz", "0.0.1").yanked(true).publish();
+    Package::new("baz", "0.0.2").yanked(true).publish();
+    cargo_process("install baz")
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[ERROR] failed to install `baz` from registry `crates-io`, no version could satisfy the requirement `"*"`
+         yanked v0.0.2
+         yanked v0.0.1
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn install_unavailable_cargo_package() {
+    Package::new("baz", "0.0.1")
+        .availability(Package::UNAVAILABLE)
+        .publish();
+
+    cargo_process("install baz")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[ERROR] failed to install `baz` from registry `crates-io`, no version could satisfy the requirement `"*"`
+    unavailable v0.0.1
+[NOTE] for more information about baz 0.0.1, visit https://crates.io/crates/baz/0.0.1
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn install_unavailable_alternative_registry() {
+    registry::alt_init();
+    Package::new("baz", "0.0.1")
+        .availability(Package::UNAVAILABLE)
+        .alternative(true)
+        .publish();
+
+    // no note linking to the crate version for non-crates.io
+    cargo_process("install baz --registry alternative")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[UPDATING] `alternative` index
+[ERROR] failed to install `baz` from registry `alternative`, no version could satisfy the requirement `"*"`
+    unavailable v0.0.1
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn install_multiple_unavailable_cargo_package() {
+    Package::new("baz", "0.0.1")
+        .availability(Package::UNAVAILABLE)
+        .publish();
+    Package::new("baz", "0.0.3")
+        .availability(Package::UNAVAILABLE)
+        .publish();
+    Package::new("baz", "0.0.2")
+        .availability(Package::UNAVAILABLE)
+        .publish();
+
+    cargo_process("install baz")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[ERROR] failed to install `baz` from registry `crates-io`, no version could satisfy the requirement `"*"`
+    unavailable v0.0.3
+    unavailable v0.0.2
+    unavailable v0.0.1
+[NOTE] for more information about baz 0.0.3, visit https://crates.io/crates/baz/0.0.3
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn install_unavailable_and_yanked_cargo_package() {
+    Package::new("baz", "0.0.1")
+        .availability(Package::UNAVAILABLE)
+        .yanked(true)
+        .publish();
+
+    cargo_process("install baz")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[ERROR] failed to install `baz` from registry `crates-io`, no version could satisfy the requirement `"*"`
+    unavailable v0.0.1
+[NOTE] for more information about baz 0.0.1, visit https://crates.io/crates/baz/0.0.1
+
+"#]])
+        .run();
+}
+
+#[cargo_test]
+fn install_older_unavailable_and_newer_yanked_cargo_package() {
+    Package::new("baz", "0.0.1")
+        .availability(Package::UNAVAILABLE)
+        .publish();
+
+    Package::new("baz", "0.0.2").yanked(true).publish();
+
+    cargo_process("install baz")
+        .arg("-Zversion-availability")
+        .masquerade_as_nightly_cargo(&["version-availability"])
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[UPDATING] `dummy-registry` index
+[ERROR] failed to install `baz` from registry `crates-io`, no version could satisfy the requirement `"*"`
+         yanked v0.0.2
+    unavailable v0.0.1
+[NOTE] for more information about baz 0.0.1, visit https://crates.io/crates/baz/0.0.1
 
 "#]])
         .run();

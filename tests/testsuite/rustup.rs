@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::env::consts::EXE_EXTENSION;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -612,15 +612,7 @@ fn cargo_install_with_toolchain_source(source: Option<&str>, stderr: impl snapbo
     assert_has_installed_exe(cargo_home(), "foo");
 }
 
-/// This fork replaces the rustup `cargo` proxy, so rustup no longer sets
-/// `RUSTUP_HOME` and the full toolchain name for it. Users switch toolchains
-/// with a short name in `RUSTUP_TOOLCHAIN` (`1.99.1` for
-/// `1.99.1-x86_64-pc-windows-msvc`). Cargo must still tell the toolchains
-/// apart instead of reusing what it learned about the previous one, and with
-/// it the units that one built.
-#[cargo_test]
-fn fork_short_toolchain_name_without_rustup_home() {
-    let rustup_home = home().join(".rustup");
+fn setup_fork_short_toolchain_env(rustup_home: &Path) -> PathBuf {
     for name in ["a", "b"] {
         let bin = rustup_home
             .join("toolchains")
@@ -657,21 +649,38 @@ fn fork_short_toolchain_name_without_rustup_home() {
             let args: Vec<_> = args.collect();
             if stem == "rustup" {
                 assert_eq!(args, ["show", "active-toolchain"]);
+                if let Some(marker) = std::env::var_os("CARGO_RUSTUP_TEST_RUSTUP_CALLED") {
+                    std::fs::write(marker, b"1").unwrap();
+                }
                 println!("{full} (overridden by environment variable RUSTUP_TOOLCHAIN)");
                 return;
             }
             assert_eq!(stem, "rustc");
+            eprintln!("rustc proxy running");
             let rustc = home.join("toolchains").join(&full).join("bin").join("rustc");
             let r = std::process::Command::new(rustc).args(args).status();
             std::process::exit(r.unwrap().code().unwrap_or(2));
         "#,
-        &[("CARGO_RUSTUP_TEST_rustup_home", rustup_home.clone())],
+        &[("CARGO_RUSTUP_TEST_rustup_home", rustup_home.to_path_buf())],
     );
     fs::hard_link(
         &proxy,
         cargo_bin.join("rustup").with_extension(EXE_EXTENSION),
     )
     .unwrap();
+    cargo_bin
+}
+
+/// This fork replaces the rustup `cargo` proxy, so rustup no longer sets
+/// `RUSTUP_HOME` and the full toolchain name for it. Users switch toolchains
+/// with a short name in `RUSTUP_TOOLCHAIN` (`1.99.1` for
+/// `1.99.1-x86_64-pc-windows-msvc`). Cargo must still tell the toolchains
+/// apart instead of reusing what it learned about the previous one, and with
+/// it the units that one built.
+#[cargo_test]
+fn fork_short_toolchain_name_without_rustup_home() {
+    let rustup_home = home().join(".rustup");
+    let cargo_bin = setup_fork_short_toolchain_env(&rustup_home);
 
     let p = project().file("src/lib.rs", "").build();
     let path = prepend_path(&cargo_bin);
@@ -694,4 +703,168 @@ fn fork_short_toolchain_name_without_rustup_home() {
         .with_stderr_contains("rustc b running")
         .with_stderr_does_not_contain("rustc a running")
         .run();
+}
+
+/// The rustup proxy puts the toolchain's `lib` directory on the dynamic
+/// loader's search path for whatever it runs. This fork is run directly
+/// instead, and Cargo then runs the toolchain's `rustc` directly too, so the
+/// fork must set that path itself: on macOS the toolchain's `rust-objcopy`
+/// finds `libLLVM.dylib` only through it.
+#[cfg(unix)]
+#[cargo_test]
+fn fork_sets_toolchain_loader_path() {
+    let toolchain = home()
+        .join(".rustup")
+        .join("toolchains")
+        .join("t-test-host");
+    let bin = toolchain.join("bin");
+    bin.mkdir_p();
+    toolchain.join("lib").mkdir_p();
+    // The toolchain's `rustc` reports the first loader path entry it sees.
+    let inner = bin.join("rustc-inner");
+    fs::rename(real_rustc_wrapper(&bin, "rustc t running"), &inner).unwrap();
+    make_exe(
+        &bin,
+        "rustc",
+        r#"
+            let var = if cfg!(target_os = "macos") {
+                "DYLD_FALLBACK_LIBRARY_PATH"
+            } else {
+                "LD_LIBRARY_PATH"
+            };
+            let first = std::env::var_os(var)
+                .and_then(|v| std::env::split_paths(&v).next())
+                .unwrap_or_default();
+            eprintln!("loader path starts with {}", first.display());
+            let r = std::process::Command::new(env!("CARGO_RUSTUP_TEST_inner"))
+                .args(std::env::args_os().skip(1))
+                .status();
+            std::process::exit(r.unwrap().code().unwrap_or(2));
+        "#,
+        &[("CARGO_RUSTUP_TEST_inner", inner)],
+    );
+
+    // `rustc` and `rustup` proxies, hard links of one binary as rustup's are.
+    let cargo_bin = home().join(".cargo").join("bin");
+    cargo_bin.mkdir_p();
+    let proxy = make_exe(
+        &cargo_bin,
+        "rustc",
+        r#"
+            let mut args = std::env::args_os();
+            let stem = std::path::PathBuf::from(args.next().unwrap())
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let args: Vec<_> = args.collect();
+            if stem == "rustup" {
+                assert_eq!(args, ["show", "active-toolchain"]);
+                println!("t-test-host (default)");
+                return;
+            }
+            let rustc = std::path::Path::new(env!("CARGO_RUSTUP_TEST_bin")).join("rustc");
+            let r = std::process::Command::new(rustc).args(args).status();
+            std::process::exit(r.unwrap().code().unwrap_or(2));
+        "#,
+        &[("CARGO_RUSTUP_TEST_bin", bin.clone())],
+    );
+    fs::hard_link(
+        &proxy,
+        cargo_bin.join("rustup").with_extension(EXE_EXTENSION),
+    )
+    .unwrap();
+
+    let p = project().file("src/lib.rs", "").build();
+    let path = prepend_path(&cargo_bin);
+    let lib = "loader path starts with [ROOT]/home/.rustup/toolchains/t-test-host/lib";
+    // Run directly: the fork pins the toolchain itself.
+    p.cargo("check")
+        .env_remove("__CARGO_FORK_DEFAULTS_OPT_OUT")
+        .env_remove("RUSTUP_HOME")
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .env("PATH", &path)
+        .with_stderr_contains("rustc t running")
+        .with_stderr_contains(lib)
+        .run();
+    // Toolchain already pinned, as by `rustup run` for `cargo +t`.
+    p.cargo("check")
+        .env_remove("__CARGO_FORK_DEFAULTS_OPT_OUT")
+        .env("RUSTUP_HOME", home().join(".rustup"))
+        .env("RUSTUP_TOOLCHAIN", "t-test-host")
+        .env("PATH", &path)
+        .arg("--release")
+        .with_stderr_contains("rustc t running")
+        .with_stderr_contains(lib)
+        .run();
+}
+
+/// When `RUSTUP_HOME` is already set in the environment (for example an XDG
+/// layout) and `RUSTUP_TOOLCHAIN` is a short name like `1.99.1` or `stable`,
+/// Cargo must still resolve the full toolchain directory name so that
+/// `.rustc_info.json` caching and the rustup-proxy bypass work. When
+/// `RUSTUP_TOOLCHAIN` already names a toolchain directory under `RUSTUP_HOME`
+/// or is an absolute path, Cargo skips invoking `rustup`.
+#[cargo_test]
+fn fork_short_toolchain_name_with_rustup_home() {
+    let rustup_home = root().join("xdg-rustup");
+    let cargo_bin = setup_fork_short_toolchain_env(&rustup_home);
+    let rustup_called = root().join("rustup-called");
+
+    let p = project().file("src/lib.rs", "").build();
+    let path = prepend_path(&cargo_bin);
+    let check = |toolchain: &OsStr| {
+        let mut execs = p.cargo("check");
+        execs
+            .env_remove("__CARGO_FORK_DEFAULTS_OPT_OUT")
+            .env("RUSTUP_HOME", &rustup_home)
+            .env("RUSTUP_TOOLCHAIN", toolchain)
+            .env("CARGO_RUSTUP_TEST_RUSTUP_CALLED", &rustup_called)
+            .env("PATH", &path);
+        execs
+    };
+
+    // Short name with RUSTUP_HOME set: resolves via rustup, bypasses rustc
+    // proxy, and enables `.rustc_info.json` caching.
+    check(OsStr::new("a"))
+        .with_stderr_contains("[CHECKING] foo v0.0.1 ([ROOT]/foo)")
+        .with_stderr_contains("rustc a running")
+        .with_stderr_does_not_contain("rustc proxy running")
+        .with_stderr_does_not_contain("rustc b running")
+        .run();
+    assert!(rustup_called.exists());
+    let build_dir = fs::read_dir(cargo_home().join("targets"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.file_name().unwrap().to_str().unwrap().starts_with("foo-"))
+        .expect("shared build dir for foo");
+    assert!(build_dir.join(".rustc_info.json").is_file());
+
+    // Switching to another short name compiles with that toolchain instead of
+    // reusing the first toolchain's units.
+    fs::remove_file(&rustup_called).unwrap();
+    check(OsStr::new("b"))
+        .with_stderr_contains("[CHECKING] foo v0.0.1 ([ROOT]/foo)")
+        .with_stderr_contains("rustc b running")
+        .with_stderr_does_not_contain("rustc proxy running")
+        .with_stderr_does_not_contain("rustc a running")
+        .run();
+    assert!(rustup_called.exists());
+
+    // Already canonical directory name under RUSTUP_HOME/toolchains: fast path
+    // skips invoking `rustup` and still bypasses the `rustc` proxy.
+    fs::remove_file(&rustup_called).unwrap();
+    check(OsStr::new("a-test-host"))
+        .with_stderr_does_not_contain("rustc proxy running")
+        .run();
+    assert!(!rustup_called.exists());
+
+    // Absolute path toolchain: fast path skips invoking `rustup` and bypasses
+    // the `rustc` proxy.
+    let abs_toolchain = rustup_home.join("toolchains").join("a-test-host");
+    check(abs_toolchain.as_os_str())
+        .with_stderr_does_not_contain("rustc proxy running")
+        .run();
+    assert!(!rustup_called.exists());
 }

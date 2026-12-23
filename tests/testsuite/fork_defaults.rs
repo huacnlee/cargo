@@ -868,7 +868,7 @@ fn worktrees_share_incremental_caches() {
         .env("CARGO_INCREMENTAL", "1")
         .arg("-v")
         .with_stderr_contains("[..] -Zremap-cwd-prefix=.[..]");
-    if cfg!(unix) {
+    if cfg!(any(unix, windows)) {
         // rustc writes through a link that stays the same across edits.
         build.with_stderr_contains(
             "[..]--out-dir [ROOT]/home/.cargo/targets/foo-[..]/debug/.out/bar-[..]",
@@ -946,17 +946,31 @@ fn self_update_needs_a_release_build() {
 /// may block on an exclusive lock for the other's crate: that deadlocked.
 #[cargo_test]
 fn parallel_builds_of_shared_deps_do_not_deadlock() {
-    use std::process::Child;
-    use std::time::{Duration, Instant};
-
-    for name in ["a", "b"] {
+    // Each Cargo must also reuse the runs of the build scripts, whatever they
+    // watch: a missing file makes `b` dirty in every build.
+    let watched = [
+        (
+            "a",
+            r#"
+            println!("cargo::rerun-if-changed=build.rs");
+            println!("cargo::rerun-if-env-changed=SETTING");
+            "#,
+        ),
+        ("b", r#"println!("cargo::rerun-if-changed=missing");"#),
+    ];
+    for (name, watched) in watched {
         Package::new(name, "1.0.0")
             .file("src/lib.rs", "")
             // Keeps each Cargo busy long enough for the other to plan
             // this crate as dirty too.
             .file(
                 "build.rs",
-                "fn main() { std::thread::sleep(std::time::Duration::from_secs(2)); }",
+                &format!(
+                    "fn main() {{ \
+                         std::thread::sleep(std::time::Duration::from_secs(2)); \
+                         {watched} \
+                     }}"
+                ),
             )
             .publish();
     }
@@ -1007,26 +1021,112 @@ fn parallel_builds_of_shared_deps_do_not_deadlock() {
         fork_cargo(p, "fetch").run();
     }
 
-    let log = |p: &Project| p.root().join("build.log");
-    let spawn = |p: &Project| -> Child {
-        let mut cmd = fork_cargo(p, "build -j1").build_command();
-        cmd.env("CARGO_LOG", "cargo::compiler::locking=trace")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::fs::File::create(log(p)).unwrap());
-        cmd.spawn().unwrap()
+    let builds = [&one, &two, &three].map(|p| (p, fork_cargo(p, "build -j1")));
+    build_in_parallel(builds);
+}
+
+/// Cargos that build the same shared crates for the first time at once run
+/// each build script one at a time in one `OUT_DIR`: another run would
+/// overwrite files the first, or the crate built from it, reads.
+#[cargo_test]
+fn parallel_builds_run_a_shared_build_script_one_at_a_time() {
+    // What the script watches decides its fingerprint after the run.
+    let crates = [
+        ("a", ""),
+        (
+            "b",
+            r#"
+            println!("cargo::rerun-if-changed=build.rs");
+            println!("cargo::rerun-if-env-changed=SETTING");
+            "#,
+        ),
+        // Dirty in every build.
+        ("c", r#"println!("cargo::rerun-if-changed=missing");"#),
+    ];
+    for (name, watched) in crates {
+        Package::new(name, "1.0.0")
+            .file(
+                "src/lib.rs",
+                r#"include!(concat!(env!("OUT_DIR"), "/value.rs"));"#,
+            )
+            .file(
+                "build.rs",
+                &format!(
+                    r#"
+                    use std::fs;
+                    use std::io::Write;
+                    use std::path::PathBuf;
+
+                    fn main() {{
+                        let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                        let running = out.join("running");
+                        fs::OpenOptions::new().write(true).create_new(true).open(&running)
+                            .expect("the script already runs in this OUT_DIR");
+                        // Empty for a while, as the output of a C compiler is.
+                        let mut value = fs::File::create(out.join("value.rs")).unwrap();
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        value.write_all(b"pub const VALUE: u32 = 1;").unwrap();
+                        fs::remove_file(running).unwrap();
+                        {watched}
+                    }}
+                    "#
+                ),
+            )
+            .publish();
+    }
+    let project_with = |dir: &str| {
+        project()
+            .at(dir)
+            .file(
+                "Cargo.toml",
+                &format!(
+                    "[package]\nname = \"{dir}\"\nversion = \"0.1.0\"\nedition = \"2015\"\n\
+                     [dependencies]\na = \"1.0\"\nb = \"1.0\"\nc = \"1.0\"\n"
+                ),
+            )
+            .file(
+                "src/main.rs",
+                "extern crate a; extern crate b; extern crate c;\n\
+                 fn main() { assert_eq!(a::VALUE + b::VALUE + c::VALUE, 3); }",
+            )
+            .build()
     };
-    let projects = [&one, &two, &three];
-    let mut children = projects.map(spawn);
-    // A deadlock hangs forever. Loaded CI machines need far more than the
-    // ~10s these builds take on an idle one.
+    let projects = ["one", "two", "three"].map(project_with);
+    for p in &projects {
+        fork_cargo(p, "fetch").run();
+    }
+    let [one, two, three] = &projects;
+    build_in_parallel([one, two, three].map(|p| (p, fork_cargo(p, "build"))));
+}
+
+/// Runs `builds` of the projects at the same time and waits for all of them
+/// to succeed, or fails the test if they have not after a long time: a
+/// deadlock hangs forever.
+fn build_in_parallel<const N: usize>(mut builds: [(&Project, Execs); N]) {
+    use std::process::Child;
+    use std::time::{Duration, Instant};
+
+    let log = |p: &Project| p.root().join("build.log");
+    let mut children: Vec<Child> = builds
+        .iter_mut()
+        .map(|(p, execs)| {
+            let mut cmd = execs.build_command();
+            cmd.env("CARGO_LOG", "cargo::compiler::locking=trace")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::fs::File::create(log(p)).unwrap());
+            cmd.spawn().unwrap()
+        })
+        .collect();
+    // Loaded CI machines need far more than the ~10s these builds take on an
+    // idle one.
     let deadline = Instant::now() + Duration::from_secs(180);
-    let mut done = [false; 3];
+    let mut done = [false; N];
     while !done.iter().all(|d| *d) {
         if Instant::now() > deadline {
             for c in &mut children {
                 let _ = c.kill();
             }
-            for p in projects {
+            for (p, _) in &builds {
                 let log = std::fs::read_to_string(log(p)).unwrap_or_default();
                 // The first fingerprint mismatch per unit tells why a Cargo
                 // never reuses what another one built.
@@ -1059,6 +1159,219 @@ fn parallel_builds_of_shared_deps_do_not_deadlock() {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Two Cargos build the shared registry crates `a` and `b` to different
+/// fingerprints, `set(execs, 1)` configuring one and `set(execs, 2)` the
+/// other. Each finds fresh, and so holds until it exits, the crate that the
+/// other has to build: if both fingerprints shared a unit directory, each
+/// would wait for the other to exit.
+fn parallel_builds_with_different_settings(set: fn(&mut Execs, u32)) {
+    for name in ["a", "b"] {
+        Package::new(name, "1.0.0")
+            .file("src/lib.rs", "")
+            .file(
+                "build.rs",
+                r#"fn main() { println!("cargo::rerun-if-env-changed=SETTING"); }"#,
+            )
+            .publish();
+    }
+    let manifest = |name: &str, deps: &str| {
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2015\"\n\
+             [dependencies]\n{deps}\n"
+        )
+    };
+    // Build `a` with the first settings and `b` with the second.
+    for (setting, dep) in [(1, "a"), (2, "b")] {
+        let dir = format!("seed-{dep}");
+        let p = project()
+            .at(&dir)
+            .file("Cargo.toml", &manifest(&dir, &format!("{dep} = \"1.0\"")))
+            .file("src/lib.rs", "")
+            .build();
+        let mut execs = fork_cargo(&p, "build");
+        set(&mut execs, setting);
+        execs.run();
+    }
+    // `slow` runs first (`-j1`, more units depend on it), so that both
+    // Cargos have planned their build, and locked what they found fresh,
+    // before either goes on to `a` and `b`.
+    let project_with =
+        |dir: &str| {
+            project()
+            .at(dir)
+            .file(
+                "Cargo.toml",
+                &manifest(
+                    dir,
+                    "a = \"1.0\"\nb = \"1.0\"\nup1 = { path = \"up1\" }\nup2 = { path = \"up2\" }",
+                ),
+            )
+            .file("src/lib.rs", "")
+            .file("slow/Cargo.toml", &basic_manifest("slow", "0.1.0"))
+            .file("slow/src/lib.rs", "")
+            .file(
+                "slow/build.rs",
+                "fn main() { std::thread::sleep(std::time::Duration::from_secs(3)); }",
+            )
+            .file(
+                "up1/Cargo.toml",
+                &manifest("up1", "slow = { path = \"../slow\" }"),
+            )
+            .file("up1/src/lib.rs", "")
+            .file("up2/Cargo.toml", &manifest("up2", "up1 = { path = \"../up1\" }"))
+            .file("up2/src/lib.rs", "")
+            .build()
+        };
+    let one = project_with("one");
+    let two = project_with("two");
+    let builds = [(&one, 1), (&two, 2)].map(|(p, setting)| {
+        fork_cargo(p, "fetch").run();
+        let mut execs = fork_cargo(p, "build -j1");
+        set(&mut execs, setting);
+        (p, execs)
+    });
+    build_in_parallel(builds);
+}
+
+#[cargo_test]
+fn parallel_builds_with_other_flags_do_not_wait_for_each_other() {
+    // `--remap-path-prefix` keeps `RUSTFLAGS` out of the directory of a unit
+    // by default, but not out of its fingerprint.
+    parallel_builds_with_different_settings(|execs, setting| {
+        execs.env(
+            "CARGO_ENCODED_RUSTFLAGS",
+            format!("--remap-path-prefix=/setting={setting}"),
+        );
+    });
+}
+
+#[cargo_test]
+fn parallel_builds_with_other_watched_variables_do_not_wait_for_each_other() {
+    // `a` and `b` watch `SETTING`, so its value goes into their fingerprints
+    // once their build scripts ran.
+    parallel_builds_with_different_settings(|execs, setting| {
+        execs.env("SETTING", setting.to_string());
+    });
+}
+
+/// Units in the shared build-dir of workspaces whose settings differ, here
+/// the linker, have their own directories. Otherwise each would rebuild the
+/// other's, and parallel builds of them could wait for each other forever.
+#[cargo_test]
+fn shared_deps_built_with_another_linker_get_their_own_units() {
+    Package::new("bar", "1.0.0")
+        .file("src/lib.rs", "")
+        .publish();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "foo"
+            version = "0.1.0"
+            edition = "2015"
+
+            [dependencies]
+            bar = "1.0"
+            "#,
+        )
+        .file("src/lib.rs", "extern crate bar;")
+        .build();
+    // Libraries are not linked, so the linker need not exist.
+    let linker = format!(
+        "target.{}.linker=\"no-such-linker\"",
+        cargo_test_support::rustc_host()
+    );
+    fork_cargo(&p, "build").run();
+    fork_cargo(&p, "build --config")
+        .arg(&linker)
+        .with_stderr_data(str![[r#"
+[COMPILING] bar v1.0.0
+[COMPILING] foo v0.1.0 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+        .run();
+    // Neither replaced the other's `bar`. (The workspace keeps one unit of
+    // `foo` per slot, see `build_dir_gc`.)
+    for args in ["build", "build --config"] {
+        let mut execs = fork_cargo(&p, args);
+        if args.ends_with("--config") {
+            execs.arg(&linker);
+        }
+        execs
+            .with_stderr_data(str![[r#"
+[COMPILING] foo v0.1.0 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+            .run();
+    }
+    let units = paths::cargo_home().join("targets/shared-deps/debug/build/bar");
+    assert_eq!(
+        fs::read_dir(&units)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().path().is_dir())
+            .count(),
+        2
+    );
+}
+
+/// The run of a shared build script, and what depends on it, has a directory
+/// per value of the environment variables the script watches.
+#[cargo_test]
+fn shared_build_script_runs_get_a_unit_per_watched_value() {
+    Package::new("bar", "1.0.0")
+        .file("src/lib.rs", "")
+        .file(
+            "build.rs",
+            r#"fn main() { println!("cargo::rerun-if-env-changed=BAR_MODE"); }"#,
+        )
+        .publish();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "foo"
+            version = "0.1.0"
+            edition = "2015"
+
+            [dependencies]
+            bar = "1.0"
+            "#,
+        )
+        .file("src/lib.rs", "extern crate bar;")
+        .build();
+    fork_cargo(&p, "build").env("BAR_MODE", "1").run();
+    fork_cargo(&p, "build")
+        .env("BAR_MODE", "2")
+        .with_stderr_data(str![[r#"
+[COMPILING] bar v1.0.0
+[COMPILING] foo v0.1.0 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+        .run();
+    // Neither replaced the other's `bar`.
+    for mode in ["1", "2"] {
+        fork_cargo(&p, "build")
+            .env("BAR_MODE", mode)
+            .with_stderr_data(str![[r#"
+[COMPILING] foo v0.1.0 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+            .run();
+    }
+    let units = paths::cargo_home().join("targets/shared-deps/debug/build/bar");
+    let runs = fs::read_dir(&units)
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().path().join("run").is_dir())
+        .count();
+    assert_eq!(runs, 2);
 }
 
 /// Waits until every child succeeds. A deadlock hangs forever, so after a

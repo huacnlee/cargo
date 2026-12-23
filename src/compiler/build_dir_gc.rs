@@ -86,6 +86,7 @@ use filetime::FileTime;
 use tracing::debug;
 
 use crate::compiler::BuildRunner;
+use crate::compiler::fingerprint;
 use crate::compiler::locking::GC_LOCK_FILE;
 use crate::compiler::shared_units::{self, OUT_LINKS_DIR, VARIANTS_DIR};
 use crate::util::flock;
@@ -447,6 +448,15 @@ fn record_variants(build_runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
         if !dir.starts_with(&shared) || !dir.is_dir() {
             continue;
         }
+        // The settings and watched variables that give the unit a directory
+        // of its own (see `compute_metadata`): units that differ in them
+        // serve different workspaces and do not replace each other.
+        let settings = fingerprint::unit_settings_hash(build_runner, unit)?;
+        let env = if unit.mode.is_run_custom_build() {
+            fingerprint::script_env_hash(&files.fingerprint_file_path(unit, ""))
+        } else {
+            0
+        };
         let variant = crate::util::to_hex(crate::util::hash_u64((
             unit.pkg.name().as_str(),
             unit.pkg.package_id().source_id().is_git(),
@@ -458,6 +468,8 @@ fn record_variants(build_runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
             &unit.rustflags,
             build_runner.bcx.extra_args_for(unit),
             &build_runner.bcx.rustc().verbose_version,
+            settings,
+            env,
         )));
         let file = dir.join(VARIANT_FILE);
         if fs::read_to_string(&file).ok().as_deref() != Some(&variant) {
@@ -1242,8 +1254,8 @@ fn remove_with_file(
     Ok(size)
 }
 
-/// Removes `--out-dir` symlinks whose unit directory is gone, and their
-/// lock files.
+/// Removes `--out-dir` links whose unit directory is gone, and their lock
+/// files.
 fn remove_dangling_out_links(profile: &Path) {
     let Ok(entries) = fs::read_dir(profile.join(OUT_LINKS_DIR)) else {
         return;
@@ -1251,7 +1263,7 @@ fn remove_dangling_out_links(profile: &Path) {
     for entry in entries.flatten() {
         let link = entry.path();
         if link.is_symlink() && !link.exists() {
-            let _ = fs::remove_file(&link);
+            let _ = shared_units::remove_out_dir_link(&link);
             let _ = fs::remove_file(link.with_extension("lock"));
         }
     }

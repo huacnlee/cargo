@@ -4,10 +4,11 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use cargo::context::StringList;
 use cargo::util::{self, CargoResult, closest_msg, command_prelude};
 use cargo::workspace::features;
 use cargo_util::{ProcessBuilder, ProcessError};
-use cargo_util_schemas::manifest::StringOrVec;
+use cargo_util_config::schema::Aliases;
 use cargo_util_terminal::Shell;
 use same_file::is_same_file;
 #[cfg(feature = "jemalloc")]
@@ -155,20 +156,11 @@ fn builtin_aliases_execs(cmd: &str) -> Option<&(&str, &str, &str)> {
 /// 3. If still cannot find any, finds one insides [`BUILTIN_ALIASES`].
 fn aliased_command(gctx: &GlobalContext, command: &str) -> CargoResult<Option<Vec<String>>> {
     let alias_name = format!("alias.{}", command);
-    let user_alias = match gctx.get_string(["alias", command]) {
-        Ok(Some(record)) => Some(
-            record
-                .val
-                .split_whitespace()
-                .map(|s| s.to_string())
-                .collect(),
-        ),
-        Ok(None) => None,
-        Err(_) => gctx.get::<Option<Vec<String>>>(["alias", command])?,
-    };
+    let user_alias = gctx.get::<Option<StringList>>(["alias", command])?;
 
     let result = user_alias.or_else(|| {
-        builtin_aliases_execs(command).map(|command_str| vec![command_str.1.to_string()])
+        builtin_aliases_execs(command)
+            .map(|command_str| StringList::new(vec![command_str.1.to_string()]))
     });
     if result
         .as_ref()
@@ -177,14 +169,14 @@ fn aliased_command(gctx: &GlobalContext, command: &str) -> CargoResult<Option<Ve
     {
         anyhow::bail!("subcommand is required, but `{alias_name}` is empty");
     }
-    Ok(result)
+    Ok(result.map(StringList::into_inner))
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum CommandInfo {
     BuiltIn { about: Option<String> },
     External { path: PathBuf },
-    Alias { target: StringOrVec },
+    Alias { target: StringList },
 }
 
 /// List all runnable commands
@@ -256,9 +248,9 @@ fn third_party_subcommands(gctx: &GlobalContext) -> BTreeMap<String, CommandInfo
 
 fn user_defined_aliases(gctx: &GlobalContext) -> BTreeMap<String, CommandInfo> {
     let mut commands = BTreeMap::new();
-    if let Ok(aliases) = gctx.get::<BTreeMap<String, StringOrVec>>(["alias"]) {
+    if let Ok(aliases) = gctx.get::<Aliases>(["alias"]) {
         for (name, target) in aliases {
-            commands.insert(name, CommandInfo::Alias { target: target });
+            commands.insert(name, CommandInfo::Alias { target });
         }
     }
     commands
@@ -506,25 +498,25 @@ fn pin_rustup_toolchain() {
     // (older install.ps1 overwrote rustup.exe through the cargo.exe link), it
     // would ask `rustup` again, starting processes without end.
     const PIN_GUARD: &str = "__CARGO_FORK_PINNING_TOOLCHAIN";
-    let toolchain = std::env::var_os("RUSTUP_TOOLCHAIN");
-    let has_home = std::env::var_os("RUSTUP_HOME").is_some();
-    // Both set: run through a rustup proxy, or set up like one.
-    if (toolchain.is_some() && has_home)
-        || std::env::var_os("RUSTC").is_some()
-        || std::env::var_os(PIN_GUARD).is_some()
-    {
+    if std::env::var_os("RUSTC").is_some() || std::env::var_os(PIN_GUARD).is_some() {
         return;
     }
-    // Like the proxy, set the full toolchain name and `RUSTUP_HOME`: Cargo
-    // keys its cache of `rustc -vV` on them. A user's `RUSTUP_TOOLCHAIN=1.99.1`
-    // alone names no toolchain directory, so Cargo would run the `rustc`
-    // proxy, cache what one toolchain answered under a key that is the same
-    // for every toolchain, and give the next toolchain's build the units of
-    // the previous one (E0514). An absolute path is already exact.
-    if !toolchain
+    let toolchain = std::env::var_os("RUSTUP_TOOLCHAIN");
+    let rustup_home_env = std::env::var_os("RUSTUP_HOME").filter(|h| !h.is_empty());
+    let rustup_home = rustup_home_env
         .as_deref()
-        .is_some_and(|t| std::path::Path::new(t).is_absolute())
-    {
+        .map(PathBuf::from)
+        .or_else(|| home::rustup_home().ok());
+    // Like the proxy, set the full toolchain name and `RUSTUP_HOME`: Cargo
+    // keys its cache of `rustc -vV` on them and looks up `toolchains/<name>`
+    // to bypass the `rustc` proxy. A short name like `RUSTUP_TOOLCHAIN=1.99.1`
+    // names no toolchain directory even when `RUSTUP_HOME` is already set, so
+    // only skip querying `rustup` when `RUSTUP_TOOLCHAIN` is an absolute path
+    // or an existing directory under `RUSTUP_HOME/toolchains`.
+    let already_pinned = toolchain
+        .as_deref()
+        .is_some_and(|t| is_pinned_toolchain(t, rustup_home.as_deref()));
+    if !already_pinned {
         let Ok(out) = std::process::Command::new("rustup")
             .args(["show", "active-toolchain"])
             .env(PIN_GUARD, "1")
@@ -540,10 +532,104 @@ fn pin_rustup_toolchain() {
         // SAFETY: single-threaded, before anything reads the environment.
         unsafe { std::env::set_var("RUSTUP_TOOLCHAIN", name) };
     }
-    if !has_home {
-        if let Ok(home) = home::rustup_home() {
+    if rustup_home_env.is_none() {
+        if let Some(home) = rustup_home {
             // SAFETY: as above.
             unsafe { std::env::set_var("RUSTUP_HOME", home) };
         }
     }
+    add_toolchain_loader_path();
 }
+
+fn is_pinned_toolchain(toolchain: &OsStr, rustup_home: Option<&Path>) -> bool {
+    let path = Path::new(toolchain);
+    if path.is_absolute() {
+        return true;
+    }
+    let Some(home) = rustup_home else {
+        return false;
+    };
+    let Some(name) = toolchain.to_str() else {
+        return false;
+    };
+    if name.contains(['/', '\\']) {
+        return false;
+    }
+    let mut components = path.components();
+    let is_single_name = matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none();
+    is_single_name && home.join("toolchains").join(name).is_dir()
+}
+
+/// Puts the pinned toolchain's `lib` directory first on the dynamic loader's
+/// search path, as the rustup proxy does for everything it runs
+/// (`Toolchain::set_ldpath` in rustup).
+///
+/// Cargo skips the `rustc` proxy and runs the toolchain's `rustc` directly
+/// when it can. Tools that `rustc` runs in turn rely on that search path: on
+/// macOS the toolchain's `rust-objcopy` finds `libLLVM.dylib` only through
+/// it, so without it every `-C strip=debuginfo` unit warns that stripping
+/// failed and keeps its debug info.
+#[cfg(unix)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "runs before the config is loaded"
+)]
+fn add_toolchain_loader_path() {
+    #[cfg(target_os = "macos")]
+    const LOADER_PATH: &str = "DYLD_FALLBACK_LIBRARY_PATH";
+    #[cfg(not(target_os = "macos"))]
+    const LOADER_PATH: &str = "LD_LIBRARY_PATH";
+
+    let Some(toolchain) = std::env::var_os("RUSTUP_TOOLCHAIN") else {
+        return;
+    };
+    let toolchain = Path::new(&toolchain);
+    // The same toolchain directories `GlobalContext::get_tool` looks in.
+    let toolchain_dir = if toolchain.is_absolute() {
+        toolchain.to_path_buf()
+    } else if toolchain.components().count() == 1 {
+        let home = std::env::var_os("RUSTUP_HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home::rustup_home().ok());
+        let Some(home) = home else {
+            return;
+        };
+        home.join("toolchains").join(toolchain)
+    } else {
+        return;
+    };
+    let lib = toolchain_dir.join("lib");
+    if !lib.is_dir() {
+        return;
+    }
+    let current = std::env::var_os(LOADER_PATH).filter(|v| !v.is_empty());
+    let mut paths: Vec<PathBuf> = current
+        .as_deref()
+        .map(|v| env::split_paths(v).collect())
+        .unwrap_or_default();
+    if paths.contains(&lib) {
+        return;
+    }
+    // Setting the variable replaces dyld's defaults, so keep them, as rustup
+    // does.
+    #[cfg(target_os = "macos")]
+    if current.is_none() {
+        if let Some(home) = std::env::var_os("HOME") {
+            paths.push(Path::new(&home).join("lib"));
+        }
+        paths.push("/usr/local/lib".into());
+        paths.push("/usr/lib".into());
+    }
+    paths.insert(0, lib);
+    if let Ok(value) = env::join_paths(paths) {
+        // SAFETY: as in `pin_rustup_toolchain`.
+        unsafe { std::env::set_var(LOADER_PATH, value) };
+    }
+}
+
+/// On Windows rustup appends the toolchain's `bin` directory to `PATH`
+/// instead; that is left as it was.
+#[cfg(not(unix))]
+fn add_toolchain_loader_path() {}

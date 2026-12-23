@@ -23,7 +23,7 @@ pub(super) const GC_LOCK_FILE: &str = ".cargo-gc-lock";
 
 /// A struct to store the lock handles for build units during compilation.
 pub struct LockManager {
-    locks: RwLock<HashMap<LockKey, FileLock>>,
+    locks: RwLock<HashMap<LockKey, UnitLock>>,
     gc_locks: Mutex<HashMap<PathBuf, FileLock>>,
 }
 
@@ -71,7 +71,7 @@ impl LockManager {
         let mut locks = self.locks.write().unwrap();
         if let Some(lock) = locks.get_mut(&key) {
             tracing::trace!("waiting for a shared lock on {key}");
-            flock::lock_shared(lock.file())?;
+            flock::lock_shared(lock.lock.file())?;
         } else {
             let fs = Filesystem::new(key.0.clone());
             let lock_msg = format!(
@@ -80,7 +80,13 @@ impl LockManager {
                 build_runner.files().unit_hash(unit)
             );
             let lock = fs.open_ro_shared_create(&key.0, build_runner.bcx.gctx, &lock_msg)?;
-            locks.insert(key.clone(), lock);
+            locks.insert(
+                key.clone(),
+                UnitLock {
+                    lock,
+                    name: lock_msg,
+                },
+            );
         }
 
         Ok(key)
@@ -90,16 +96,23 @@ impl LockManager {
         self.gc_locks.lock().unwrap().clear();
     }
 
-    #[instrument(skip(self))]
-    pub fn lock(&self, key: &LockKey) -> CargoResult<()> {
+    /// Takes an exclusive lock on `key`. `on_wait` is told what this waits
+    /// for if another Cargo holds it.
+    #[instrument(skip(self, on_wait))]
+    pub fn lock(&self, key: &LockKey, on_wait: &dyn Fn(String)) -> CargoResult<()> {
         let locks = self.locks.read().unwrap();
-        if let Some(lock) = locks.get(&key) {
-            tracing::trace!("waiting for an exclusive lock on {key}");
-            flock::lock_exclusive(lock.file())?;
-        } else {
+        let Some(lock) = locks.get(&key) else {
             bail!("lock was not found in lock manager: {key}");
+        };
+        let file = lock.lock.file();
+        match flock::try_lock_exclusive(file) {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => return Err(e.into()),
         }
-
+        tracing::trace!("waiting for an exclusive lock on {key}");
+        on_wait(format!("waiting for file lock on {}", lock.name));
+        flock::lock_exclusive(file)?;
         Ok(())
     }
 
@@ -118,17 +131,35 @@ impl LockManager {
     /// Cargo that is building the unit right now, and that never waits on
     /// another lock. Once the unit is built elsewhere it is reused. If it is
     /// still not built (only readers hold it), this retries with a backoff.
-    #[instrument(skip(self, built_elsewhere))]
+    ///
+    /// That retry only ends when the readers exit, so it must never wait for
+    /// readers of a unit they built to another fingerprint: they may wait
+    /// for this Cargo in turn, and both then wait forever. Units in the
+    /// build-dir shared between workspaces get a directory per fingerprint
+    /// for this (see `compute_metadata`), so other readers of a unit not
+    /// built for this Cargo only hold it while they check it themselves.
+    /// The one gap: two Cargos that run a build script there for the first
+    /// time at once, with different values of the variables it watches.
+    ///
+    /// `on_wait` is told, once, what this waits for when it has to wait.
+    #[instrument(skip(self, built_elsewhere, on_wait))]
     pub fn lock_or_reuse(
         &self,
         key: &LockKey,
         built_elsewhere: &dyn Fn() -> bool,
+        on_wait: &dyn Fn(String),
     ) -> CargoResult<bool> {
         let locks = self.locks.read().unwrap();
         let Some(lock) = locks.get(key) else {
             bail!("lock was not found in lock manager: {key}");
         };
-        let file = lock.file();
+        let file = lock.lock.file();
+        let mut told = false;
+        let mut tell = |what: String| {
+            if !std::mem::replace(&mut told, true) {
+                on_wait(what);
+            }
+        };
         let mut backoff = Duration::from_millis(10);
         loop {
             match flock::try_lock_exclusive(file) {
@@ -140,13 +171,22 @@ impl LockManager {
                 Err(TryLockError::Error(e)) => return Err(e.into()),
             }
             tracing::trace!("{key} is busy, waiting for a shared lock");
-            flock::lock_shared(file)?;
+            match flock::try_lock_shared(file) {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => {
+                    // Another Cargo is building it.
+                    tell(format!("waiting for file lock on {}", lock.name));
+                    flock::lock_shared(file)?;
+                }
+                Err(TryLockError::Error(e)) => return Err(e.into()),
+            }
             if built_elsewhere() {
                 tracing::trace!("reusing {key}");
                 return Ok(false);
             }
             flock::unlock(file)?;
             tracing::trace!("{key} is locked but not built yet, retrying in {backoff:?}");
+            tell(format!("waiting for other builds to release {}", lock.name));
             std::thread::sleep(backoff);
             backoff = (backoff * 2).min(Duration::from_secs(1));
         }
@@ -159,7 +199,7 @@ impl LockManager {
         let Some(lock) = locks.get(key) else {
             bail!("lock was not found in lock manager: {key}");
         };
-        flock::downgrade_to_shared(lock.file())?;
+        flock::downgrade_to_shared(lock.lock.file())?;
         Ok(())
     }
 
@@ -167,11 +207,17 @@ impl LockManager {
     pub fn unlock(&self, key: &LockKey) -> CargoResult<()> {
         let locks = self.locks.read().unwrap();
         if let Some(lock) = locks.get(key) {
-            flock::unlock(lock.file())?;
+            flock::unlock(lock.lock.file())?;
         };
 
         Ok(())
     }
+}
+
+/// The lock on a unit, and how messages name the unit.
+struct UnitLock {
+    lock: FileLock,
+    name: String,
 }
 
 /// Takes the lock `open` returns until it is the lock of the file now at its

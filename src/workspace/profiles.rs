@@ -977,7 +977,7 @@ impl Hash for DebugInfo {
 
 impl PartialOrd for DebugInfo {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        self.into_inner().partial_cmp(&other.into_inner())
+        Some(self.cmp(other))
     }
 }
 
@@ -1103,7 +1103,7 @@ impl Hash for Strip {
 
 impl PartialOrd for Strip {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        self.into_inner().partial_cmp(&other.into_inner())
+        Some(self.cmp(other))
     }
 }
 

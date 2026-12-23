@@ -11,6 +11,7 @@
 //! Avoid depending on Cargo's `GlobalContext` directly.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::path::PathBuf;
@@ -45,6 +46,7 @@ pub struct Config {
     pub paths: Option<Vec<ConfigRootRelativePath>>,
     pub target_applies_to_host: Option<bool>,
 
+    pub alias: Option<Aliases>,
     pub build: Option<CargoBuildConfig>,
     pub cache: Option<CargoCacheConfig>,
     pub cargo_new: Option<CargoNewConfig>,
@@ -53,6 +55,7 @@ pub struct Config {
     pub env: Option<EnvConfig>,
     pub future_incompat_report: Option<CargoFutureIncompatConfig>,
     pub http: Option<CargoHttpConfig>,
+    pub install: Option<InstallConfig>,
     pub net: Option<CargoNetConfig>,
     pub patch: Option<HashMap<String, HashMap<String, PatchDependency>>>,
     pub path_bases: Option<HashMap<String, ConfigRootRelativePath>>,
@@ -69,6 +72,7 @@ pub struct Config {
 /// Cargo's `credentials.toml` file
 #[cfg(feature = "unstable-schema")]
 #[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
 pub struct Credentials {
     pub registry: Option<RegistryCredential>,
     pub registries: Option<HashMap<String, RegistryCredential>>,
@@ -150,6 +154,7 @@ impl IncludeConfig {
 /// Represents a config-include value in the configuration.
 #[cfg_attr(feature = "unstable-schema", derive(schemars::JsonSchema))]
 #[derive(Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub struct DetailedIncludeConfig {
     pub path: ConfigParentRelativePath,
     /// Whether this include is optional (missing files are silently ignored)
@@ -186,6 +191,16 @@ impl DetailedIncludeConfig {
             Some(abs_path)
         }
     }
+}
+
+pub type Aliases = BTreeMap<String, StringList>;
+
+#[cfg_attr(feature = "unstable-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct InstallConfig {
+    pub root: Option<ConfigRootRelativePath>,
+    pub profile: Option<ProfileName>,
 }
 
 pub type PatchDependency = cargo_util_schemas::manifest::TomlDependency<ConfigRootRelativePath>;
@@ -238,7 +253,7 @@ pub struct CargoNewConfig {
 
 #[cfg_attr(feature = "unstable-schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum VersionControl {
     Git,
     Hg,
@@ -325,6 +340,7 @@ pub struct DocConfig {
 #[cfg_attr(feature = "unstable-schema", derive(schemars::JsonSchema))]
 #[derive(Deserialize, Serialize, Debug)]
 #[serde(default)]
+#[serde(rename_all = "kebab-case")]
 pub struct RustdocExternMap {
     #[serde(deserialize_with = "default_crates_io_to_docs_rs")]
     /// * Key is the registry name in the configuration `[registries.<name>]`.
@@ -369,7 +385,7 @@ impl hash::Hash for RustdocExternMap {
 /// [1]: https://doc.rust-lang.org/nightly/cargo/reference/unstable.html#rustdoc-map
 #[cfg_attr(feature = "unstable-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Hash, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum RustdocExternMode {
     /// Use a local `file://` URL.
     Local,
@@ -746,7 +762,7 @@ pub enum BuildStdWhen {
 /// Valid values are "core", "alloc", "std", or an array of crate names
 #[cfg_attr(feature = "unstable-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum BuildStdCrates {
     Core,
     Alloc,
@@ -927,6 +943,7 @@ pub struct TermConfig {
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct ProgressConfig {
+    #[cfg_attr(feature = "unstable-schema", serde(default))]
     pub when: ProgressWhen,
     pub width: Option<usize>,
     /// Communicate progress status with a terminal
@@ -998,6 +1015,7 @@ impl<'de> Deserialize<'de> for EnvConfigValueInner {
         D: serde::Deserializer<'de>,
     {
         #[derive(Deserialize)]
+        #[serde(rename_all = "kebab-case")]
         struct WithOptions {
             value: ConfigRootRelativePath,
             #[serde(default)]
@@ -1401,10 +1419,22 @@ impl PathAndArgs {
 /// ```
 #[cfg_attr(feature = "unstable-schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "unstable-schema", schemars(extend("type" = ["array", "string"])))]
-#[derive(Debug, Deserialize, Serialize, Clone)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, Clone)]
 pub struct StringList(Vec<String>);
 
 impl StringList {
+    pub fn new(list: Vec<String>) -> Self {
+        Self(list)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    pub fn into_inner(self) -> Vec<String> {
+        self.0
+    }
+
     pub fn as_slice(&self) -> &[String] {
         &self.0
     }

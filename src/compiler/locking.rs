@@ -185,13 +185,25 @@ impl LockManager {
     /// That retry only ends when the readers exit, so it must never wait for
     /// readers of a unit they built to another fingerprint: they may wait
     /// for this Cargo in turn, and both then wait forever. Units in the
-    /// build-dir shared between workspaces get a directory per fingerprint
-    /// for this (see `compute_metadata`), so other readers of a unit not
-    /// built for this Cargo only hold it while they check it themselves.
-    /// Two gaps are left: two Cargos that run a build script there for the
-    /// first time at once, with different values of the variables it watches,
-    /// and worktrees that build a shared workspace unit to different
-    /// fingerprints, for example with another linker.
+    /// build-dir shared between workspaces, and those worktrees share, get a
+    /// directory per fingerprint for this (see `compute_metadata`), so other
+    /// readers of a unit not built for this Cargo only hold it while they
+    /// check it themselves. Worktrees do not run a workspace build script in
+    /// one directory at once either (see `SharedUnits::claim`).
+    ///
+    /// What a unit reads is only known once it is built. So gaps are left
+    /// where two Cargos have to build the same units at once and cannot use
+    /// each other's:
+    ///
+    /// * two workspaces that run a registry or git package's build script for
+    ///   the first time, with different values of the variables it watches,
+    /// * two worktrees that build a workspace crate which reads a path in its
+    ///   checkout (`CARGO_MANIFEST_DIR`) for the first time,
+    /// * two worktrees that build a workspace crate which reads a file outside
+    ///   its package, or a variable they set differently, or whose files are
+    ///   edited during the build, and
+    /// * a Cargo and one that a build script it runs starts in the same
+    ///   checkout, if both have to run a workspace build script again.
     ///
     /// `on_wait` is told, once, what this waits for when it has to wait.
     #[instrument(skip(self, built_elsewhere, on_wait))]

@@ -1280,6 +1280,218 @@ fn parallel_builds_of_shared_workspace_units_do_not_deadlock() {
     }
 }
 
+/// Two worktrees build the workspace crates `x` and `y` at the same time, in
+/// opposite orders: one builds `x` before `y`, the other `y` before `x`. Each
+/// holds the crate it built until it exits, so if it could not be used by the
+/// other, both would wait forever. `seed` runs in the first worktree before
+/// that. `linkers` are those of each worktree.
+///
+/// Returns both worktrees, with the arguments that built them.
+#[cfg(unix)]
+fn build_worktrees_in_opposite_orders(
+    script: Option<&str>,
+    lib: &str,
+    seed: Option<&str>,
+    linkers: [&str; 2],
+) -> (Project, [(PathBuf, &'static str); 2]) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let p = git::new("ws", |mut p| {
+        p = p.file(
+            "Cargo.toml",
+            r#"
+            [workspace]
+            members = ["x", "y", "ux1", "ux2", "uy1", "uy2"]
+            resolver = "2"
+            "#,
+        );
+        for (name, dep) in [
+            ("x", None),
+            ("y", None),
+            ("ux1", Some("x")),
+            ("ux2", Some("ux1")),
+            ("uy1", Some("y")),
+            ("uy2", Some("uy1")),
+        ] {
+            let mut manifest = basic_manifest(name, "0.1.0");
+            if let Some(dep) = dep {
+                manifest += &format!("[dependencies]\n{dep} = {{ path = \"../{dep}\" }}\n");
+                p = p.file(
+                    format!("{name}/src/lib.rs"),
+                    &format!("extern crate {dep};"),
+                );
+            } else {
+                p = p.file(format!("{name}/src/lib.rs"), lib);
+                if let Some(script) = script {
+                    p = p.file(format!("{name}/build.rs"), script);
+                }
+            }
+            p = p.file(format!("{name}/Cargo.toml"), &manifest);
+        }
+        p
+    });
+    let wt = paths::root().join("ws-wt");
+    git2::Repository::open(p.root())
+        .unwrap()
+        .worktree("ws-wt", &wt, Some(&git2::WorktreeAddOptions::new()))
+        .unwrap();
+    if let Some(seed) = seed {
+        fork_cargo(&p, seed).run();
+    }
+
+    for (dir, linker) in [(p.root(), linkers[0]), (wt.clone(), linkers[1])] {
+        if !linker.is_empty() {
+            let host = cargo_test_support::rustc_host();
+            fs::create_dir(dir.join(".cargo")).unwrap();
+            fs::write(
+                dir.join(".cargo/config.toml"),
+                format!("[target.{host}]\nlinker = \"{linker}\"\n"),
+            )
+            .unwrap();
+        }
+    }
+
+    // Both Cargos plan `x` and `y` as dirty before either has built one.
+    let wrapper = paths::root().join("slow-rustc.sh");
+    fs::write(
+        &wrapper,
+        "#!/bin/sh\ncase \"$*\" in *\"--crate-name x \"* | *\"--crate-name y \"*) sleep 2 ;; esac\n\
+         exec \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let log = |name: &str| paths::root().join(format!("{name}.log"));
+    // The crate with more dependents builds first.
+    let builds = [
+        (p.root(), "build -j1 -p ux2 -p y"),
+        (wt, "build -j1 -p uy2 -p x"),
+    ];
+    let mut children = [("xy", &builds[0]), ("yx", &builds[1])].map(|(name, (dir, args))| {
+        fork_cargo(&p, args)
+            .cwd(dir)
+            .env("RUSTC_WRAPPER", &wrapper)
+            .env("CARGO_LOG", "cargo::compiler::locking=trace")
+            .build_command()
+            .stdout(std::process::Stdio::null())
+            .stderr(fs::File::create(log(name)).unwrap())
+            .spawn()
+            .unwrap()
+    });
+    wait_for_builds(&mut children, || {
+        print_log_tails(&[("xy", log("xy")), ("yx", log("yx"))]);
+    });
+    (p, builds)
+}
+
+/// The run of a build script that any checkout can use.
+#[cfg(unix)]
+#[cargo_test]
+fn parallel_worktree_builds_with_build_scripts_do_not_deadlock() {
+    let script = r#"fn main() { println!("cargo::rerun-if-changed=build.rs"); }"#;
+    let (p, builds) = build_worktrees_in_opposite_orders(Some(script), "", None, ["", ""]);
+    // What each built stays fresh, though one could now use the other's.
+    for (dir, args) in builds {
+        fork_cargo(&p, args)
+            .cwd(dir)
+            .with_stderr_data(str![[r#"
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+            .run();
+    }
+}
+
+/// A script without `rerun-if-*` watches the mtimes of its checkout, so no
+/// other checkout can use its run, nor what depends on it.
+#[cfg(unix)]
+#[cargo_test]
+fn parallel_worktree_builds_with_build_scripts_of_one_checkout_do_not_deadlock() {
+    let script = r#"
+        fn main() {
+            let root = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+            println!("cargo::rustc-env=ROOT={root}");
+        }
+    "#;
+    let lib = "pub const ROOT: &str = env!(\"ROOT\");";
+    let (p, builds) = build_worktrees_in_opposite_orders(Some(script), lib, None, ["", ""]);
+    for (dir, args) in builds {
+        fork_cargo(&p, args)
+            .cwd(dir)
+            .with_stderr_data(str![[r#"
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+            .run();
+    }
+}
+
+/// A build only claims the runs it makes. Here it follows the record of a run
+/// for other inputs, whose output was collected, to one that is fresh.
+#[cargo_test]
+fn claims_of_other_build_script_runs_do_not_rebuild() {
+    let (p, wt) = repo_with_worktree("fn main() { bar::bar(); }");
+    // Outside of the package, so it only tells the runs apart.
+    let script = r#"fn main() { println!("cargo::rerun-if-changed=../data.txt"); }"#;
+    write_both(&p, &wt, "bar/build.rs", script);
+    for data in ["1", "2"] {
+        write_both(&p, &wt, "data.txt", data);
+        fork_cargo(&p, "build").run();
+    }
+    let runs = fs::read_dir(shared_build_dir().join("debug/build/bar"))
+        .unwrap()
+        .filter(|entry| entry.as_ref().unwrap().path().join("run").exists())
+        .count();
+    assert_eq!(runs, 1, "the first run was not collected");
+    let claims = fs::read_dir(shared_build_dir().join(".cargo-variants"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "lock"))
+        .map(|path| {
+            let file = fs::File::options().write(true).open(path).unwrap();
+            file.try_lock().unwrap();
+            file
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(claims.len(), 2);
+    for dir in [p.root(), wt] {
+        fork_cargo(&p, "build")
+            .cwd(dir)
+            .with_stderr_data(str![[r#"
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+            .run();
+    }
+}
+
+/// Crates that include code their build script generated can be reused by
+/// another checkout that uses the same run of the script.
+#[cfg(unix)]
+#[cargo_test]
+fn parallel_worktree_builds_with_generated_code_do_not_deadlock() {
+    let script = r#"
+        fn main() {
+            println!("cargo::rerun-if-changed=build.rs");
+            let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+            std::fs::write(out.join("generated.rs"), "pub fn f() {}").unwrap();
+        }
+    "#;
+    let lib = "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));";
+    // Runs the scripts, but does not build the libraries.
+    let seed = Some("check -p x -p y");
+    build_worktrees_in_opposite_orders(Some(script), lib, seed, ["", ""]);
+}
+
+/// The linker goes into the fingerprint of every unit, so neither checkout
+/// can use what the other built.
+#[cfg(unix)]
+#[cargo_test]
+fn parallel_worktree_builds_with_another_linker_do_not_deadlock() {
+    // Libraries are not linked, so the linkers need not exist.
+    build_worktrees_in_opposite_orders(None, "", None, ["one", "two"]);
+}
+
 /// Two worktrees build the same crate at the same time with other values of a
 /// variable it reads with `option_env!`. Neither may take the other's build of
 /// the crate, nor of the binary that links it.

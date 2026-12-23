@@ -946,14 +946,31 @@ fn self_update_needs_a_release_build() {
 /// may block on an exclusive lock for the other's crate: that deadlocked.
 #[cargo_test]
 fn parallel_builds_of_shared_deps_do_not_deadlock() {
-    for name in ["a", "b"] {
+    // Each Cargo must also reuse the runs of the build scripts, whatever they
+    // watch: a missing file makes `b` dirty in every build.
+    let watched = [
+        (
+            "a",
+            r#"
+            println!("cargo::rerun-if-changed=build.rs");
+            println!("cargo::rerun-if-env-changed=SETTING");
+            "#,
+        ),
+        ("b", r#"println!("cargo::rerun-if-changed=missing");"#),
+    ];
+    for (name, watched) in watched {
         Package::new(name, "1.0.0")
             .file("src/lib.rs", "")
             // Keeps each Cargo busy long enough for the other to plan
             // this crate as dirty too.
             .file(
                 "build.rs",
-                "fn main() { std::thread::sleep(std::time::Duration::from_secs(2)); }",
+                &format!(
+                    "fn main() {{ \
+                         std::thread::sleep(std::time::Duration::from_secs(2)); \
+                         {watched} \
+                     }}"
+                ),
             )
             .publish();
     }
@@ -1006,6 +1023,80 @@ fn parallel_builds_of_shared_deps_do_not_deadlock() {
 
     let builds = [&one, &two, &three].map(|p| (p, fork_cargo(p, "build -j1")));
     build_in_parallel(builds);
+}
+
+/// Cargos that build the same shared crates for the first time at once run
+/// each build script one at a time in one `OUT_DIR`: another run would
+/// overwrite files the first, or the crate built from it, reads.
+#[cargo_test]
+fn parallel_builds_run_a_shared_build_script_one_at_a_time() {
+    // What the script watches decides its fingerprint after the run.
+    let crates = [
+        ("a", ""),
+        (
+            "b",
+            r#"
+            println!("cargo::rerun-if-changed=build.rs");
+            println!("cargo::rerun-if-env-changed=SETTING");
+            "#,
+        ),
+        // Dirty in every build.
+        ("c", r#"println!("cargo::rerun-if-changed=missing");"#),
+    ];
+    for (name, watched) in crates {
+        Package::new(name, "1.0.0")
+            .file(
+                "src/lib.rs",
+                r#"include!(concat!(env!("OUT_DIR"), "/value.rs"));"#,
+            )
+            .file(
+                "build.rs",
+                &format!(
+                    r#"
+                    use std::fs;
+                    use std::io::Write;
+                    use std::path::PathBuf;
+
+                    fn main() {{
+                        let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+                        let running = out.join("running");
+                        fs::OpenOptions::new().write(true).create_new(true).open(&running)
+                            .expect("the script already runs in this OUT_DIR");
+                        // Empty for a while, as the output of a C compiler is.
+                        let mut value = fs::File::create(out.join("value.rs")).unwrap();
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        value.write_all(b"pub const VALUE: u32 = 1;").unwrap();
+                        fs::remove_file(running).unwrap();
+                        {watched}
+                    }}
+                    "#
+                ),
+            )
+            .publish();
+    }
+    let project_with = |dir: &str| {
+        project()
+            .at(dir)
+            .file(
+                "Cargo.toml",
+                &format!(
+                    "[package]\nname = \"{dir}\"\nversion = \"0.1.0\"\nedition = \"2015\"\n\
+                     [dependencies]\na = \"1.0\"\nb = \"1.0\"\nc = \"1.0\"\n"
+                ),
+            )
+            .file(
+                "src/main.rs",
+                "extern crate a; extern crate b; extern crate c;\n\
+                 fn main() { assert_eq!(a::VALUE + b::VALUE + c::VALUE, 3); }",
+            )
+            .build()
+    };
+    let projects = ["one", "two", "three"].map(project_with);
+    for p in &projects {
+        fork_cargo(p, "fetch").run();
+    }
+    let [one, two, three] = &projects;
+    build_in_parallel([one, two, three].map(|p| (p, fork_cargo(p, "build"))));
 }
 
 /// Runs `builds` of the projects at the same time and waits for all of them

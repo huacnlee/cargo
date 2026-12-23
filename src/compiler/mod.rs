@@ -268,12 +268,16 @@ fn compile<'gctx>(
                     rustc(build_runner, unit, exec)?
                 };
                 let work = work.then(link_targets(build_runner, unit, false)?);
-                // Another Cargo may build a shared unit while this one waits
-                // for the exclusive lock below; reuse its output then.
+                // Another Cargo may build a shared unit (either in shared-deps
+                // or a content-keyed workspace unit) while this one waits for
+                // the exclusive lock below; reuse its output then.
+                let is_reusable_shared = build_runner.files().is_shared_unit(unit)
+                    || build_runner
+                        .shared_units
+                        .as_ref()
+                        .is_some_and(|s| s.content(unit).is_some());
                 match fingerprint::built_elsewhere(build_runner, unit) {
-                    Some(built_elsewhere)
-                        if lock.is_some() && build_runner.files().is_shared_unit(unit) =>
-                    {
+                    Some(built_elsewhere) if lock.is_some() && is_reusable_shared => {
                         let built_elsewhere: Arc<dyn Fn() -> bool + Send + Sync> =
                             Arc::new(built_elsewhere);
                         reuse_check = Some(Arc::clone(&built_elsewhere));
@@ -349,11 +353,13 @@ fn compile<'gctx>(
         // to reuse a run, and wrapping the others, which cannot be reused,
         // deadlocks parallel builds sharing a build dir.
         if build_runner.bcx.gctx.cli_unstable().fine_grain_locking
-            && job.freshness().is_dirty()
-            && !unit.mode.is_run_custom_build()
-            && !unit.mode.is_doc_test()
+            && let Some(lock) = lock
         {
-            if let Some(lock) = lock {
+            if !job.freshness().is_dirty() {
+                // Fresh units keep their shared `.lock` until Cargo exits,
+                // so they no longer need the separate queued-unit GC lock.
+                build_runner.lock_manager.release_gc_lock(&lock);
+            } else if !unit.mode.is_run_custom_build() && !unit.mode.is_doc_test() {
                 // Here we unlock the current shared lock to avoid deadlocking with other cargo
                 // processes. Then we configure our compile job to take an exclusive lock
                 // before starting. Once we are done compiling (including both rmeta and rlib)

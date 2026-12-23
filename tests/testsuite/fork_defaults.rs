@@ -1161,6 +1161,189 @@ fn build_in_parallel<const N: usize>(mut builds: [(&Project, Execs); N]) {
     }
 }
 
+/// Two worktrees of the same workspace compile the same two content-keyed
+/// shared workspace crates (`a` and `b`) in opposite orders concurrently.
+/// Without `lock_or_reuse` on content-keyed workspace units, each holds a
+/// shared lock on the crate it built and blocks forever on an exclusive lock
+/// for the other.
+#[cargo_test]
+#[cfg(unix)]
+fn parallel_builds_of_shared_workspace_units_do_not_deadlock() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::process::Child;
+    use std::time::{Duration, Instant};
+
+    let p = git::new("ws", |p| {
+        p.file(
+            "Cargo.toml",
+            r#"
+            [workspace]
+            members = ["a", "b", "up_a1", "up_a2", "up_b1", "up_b2", "app_a", "app_b"]
+            resolver = "2"
+            "#,
+        )
+        .file("a/Cargo.toml", &basic_lib_manifest("a"))
+        .file("a/src/lib.rs", "pub fn a() -> u32 { 1 }\n")
+        .file("b/Cargo.toml", &basic_lib_manifest("b"))
+        .file("b/src/lib.rs", "pub fn b() -> u32 { 2 }\n")
+        .file(
+            "up_a1/Cargo.toml",
+            "[package]\nname = \"up_a1\"\nversion = \"0.1.0\"\nedition = \"2015\"\n[dependencies]\na = { path = \"../a\" }\n",
+        )
+        .file("up_a1/src/lib.rs", "pub fn f() -> u32 { a::a() }\n")
+        .file(
+            "up_a2/Cargo.toml",
+            "[package]\nname = \"up_a2\"\nversion = \"0.1.0\"\nedition = \"2015\"\n[dependencies]\nup_a1 = { path = \"../up_a1\" }\n",
+        )
+        .file("up_a2/src/lib.rs", "pub fn f() -> u32 { up_a1::f() }\n")
+        .file(
+            "up_b1/Cargo.toml",
+            "[package]\nname = \"up_b1\"\nversion = \"0.1.0\"\nedition = \"2015\"\n[dependencies]\nb = { path = \"../b\" }\n",
+        )
+        .file("up_b1/src/lib.rs", "pub fn f() -> u32 { b::b() }\n")
+        .file(
+            "up_b2/Cargo.toml",
+            "[package]\nname = \"up_b2\"\nversion = \"0.1.0\"\nedition = \"2015\"\n[dependencies]\nup_b1 = { path = \"../up_b1\" }\n",
+        )
+        .file("up_b2/src/lib.rs", "pub fn f() -> u32 { up_b1::f() }\n")
+        .file(
+            "app_a/Cargo.toml",
+            "[package]\nname = \"app_a\"\nversion = \"0.1.0\"\nedition = \"2015\"\n[dependencies]\na = { path = \"../a\" }\nb = { path = \"../b\" }\nup_a2 = { path = \"../up_a2\" }\n",
+        )
+        .file(
+            "app_a/src/lib.rs",
+            "pub fn f() -> u32 { a::a() + b::b() + up_a2::f() }\n",
+        )
+        .file(
+            "app_b/Cargo.toml",
+            "[package]\nname = \"app_b\"\nversion = \"0.1.0\"\nedition = \"2015\"\n[dependencies]\na = { path = \"../a\" }\nb = { path = \"../b\" }\nup_b2 = { path = \"../up_b2\" }\n",
+        )
+        .file(
+            "app_b/src/lib.rs",
+            "pub fn f() -> u32 { a::a() + b::b() + up_b2::f() }\n",
+        )
+    });
+    let repo = git2::Repository::open(p.root()).unwrap();
+    let wt = paths::root().join("ws-wt");
+    repo.worktree("ws-wt", &wt, Some(&git2::WorktreeAddOptions::new()))
+        .unwrap();
+
+    // Slow down `a` and `b` compiles so both Cargos plan both as dirty before
+    // either finishes its first unit.
+    let wrapper = paths::root().join("slow-rustc.sh");
+    std::fs::write(
+        &wrapper,
+        "#!/bin/sh\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"--crate-name\" ] && { [ \"$arg\" = \"a\" ] || [ \"$arg\" = \"b\" ]; }; then\n    sleep 1\n  fi\n  prev=\"$arg\"\ndone\nexec \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let spawn = |cwd: &Path, pkg: &str| -> Child {
+        let mut cmd = fork_cargo(&p, &format!("build -p {pkg} -j1")).build_command();
+        cmd.current_dir(cwd)
+            .env("RUSTC_WRAPPER", &wrapper)
+            .env("CARGO_LOG", "cargo::compiler::locking=trace")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(cwd.join("build.log")).unwrap());
+        cmd.spawn().unwrap()
+    };
+
+    let dirs = [p.root(), wt.clone()];
+    let mut children = [spawn(&dirs[0], "app_a"), spawn(&dirs[1], "app_b")];
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut done = [false; 2];
+    while !done.iter().all(|d| *d) {
+        if Instant::now() > deadline {
+            for c in &mut children {
+                let _ = c.kill();
+            }
+            for dir in &dirs {
+                let log = std::fs::read_to_string(dir.join("build.log")).unwrap_or_default();
+                let tail: Vec<_> = log.lines().rev().take(15).collect();
+                eprintln!("--- {} (last lines) ---", dir.display());
+                for line in tail.into_iter().rev() {
+                    eprintln!("{line}");
+                }
+            }
+            panic!("parallel worktree builds of shared workspace units deadlocked");
+        }
+        for (child, done) in children.iter_mut().zip(&mut done) {
+            if !*done {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(status.success(), "build failed: {status}");
+                    *done = true;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Two worktrees build the same crate at the same time with other values of a
+/// variable it reads with `option_env!`. Neither may take the other's build of
+/// the crate, nor of the binary that links it.
+#[cfg(unix)]
+#[cargo_test]
+fn parallel_builds_with_other_variables_do_not_share_units() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let p = git::new("ws", |p| {
+        p.file(
+            "Cargo.toml",
+            r#"
+            [workspace]
+            members = ["a", "app"]
+            resolver = "2"
+            "#,
+        )
+        .file("a/Cargo.toml", &basic_lib_manifest("a"))
+        .file(
+            "a/src/lib.rs",
+            "pub fn a() -> &'static str { option_env!(\"FORK_TEST_VAR\").unwrap_or(\"unset\") }\n",
+        )
+        .file(
+            "app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2015\"\n[dependencies]\na = { path = \"../a\" }\n",
+        )
+        .file(
+            "app/src/main.rs",
+            "extern crate a;\nfn main() { println!(\"{}\", a::a()); }\n",
+        )
+    });
+    let repo = git2::Repository::open(p.root()).unwrap();
+    let wt = paths::root().join("ws-wt");
+    repo.worktree("ws-wt", &wt, Some(&git2::WorktreeAddOptions::new()))
+        .unwrap();
+
+    // Both Cargos plan `a` as dirty before either has built it.
+    let wrapper = paths::root().join("slow-rustc.sh");
+    fs::write(
+        &wrapper,
+        "#!/bin/sh\ncase \"$*\" in *\"--crate-name a \"*) sleep 2 ;; esac\nexec \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let builds = [(p.root(), "one"), (wt, "two")].map(|(dir, value)| {
+        let child = fork_cargo(&p, "build -p app -j1")
+            .build_command()
+            .current_dir(&dir)
+            .env("RUSTC_WRAPPER", &wrapper)
+            .env("FORK_TEST_VAR", value)
+            .spawn()
+            .unwrap();
+        (dir, value, child)
+    });
+    for (dir, value, mut child) in builds {
+        assert!(child.wait().unwrap().success());
+        let output = std::process::Command::new(dir.join("target/debug/app"))
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), value);
+    }
+}
+
 /// Two Cargos build the shared registry crates `a` and `b` to different
 /// fingerprints, `set(execs, 1)` configuring one and `set(execs, 2)` the
 /// other. Each finds fresh, and so holds until it exits, the crate that the

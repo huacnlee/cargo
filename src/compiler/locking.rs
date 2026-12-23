@@ -17,9 +17,41 @@ use crate::{
     util::{FileLock, Filesystem},
 };
 
-use std::{collections::hash_map::Entry, fs::TryLockError, sync::Mutex, time::Duration};
+use std::{
+    collections::hash_map::Entry,
+    ffi::{OsStr, OsString},
+    fs::TryLockError,
+    path::Path,
+    sync::Mutex,
+    time::Duration,
+};
 
 pub(super) const GC_LOCK_FILE: &str = ".cargo-gc-lock";
+const UNIT_GC_LOCK_SUFFIX: &str = ".gc-lock";
+
+/// Name of the sibling GC lock file for a unit directory `<hash>` inside
+/// `build/<pkg>/`. Keeping the lock per-unit (outside the removable unit
+/// directory) protects queued dirty units without blocking GC from reclaiming
+/// other stale hashes of the same package.
+pub(super) fn unit_gc_lock_name(unit_name: &OsStr) -> OsString {
+    let mut name = OsString::from(".");
+    name.push(unit_name);
+    name.push(UNIT_GC_LOCK_SUFFIX);
+    name
+}
+
+/// Full path of the per-unit GC lock file for `unit_dir` (`build/<pkg>/<hash>`).
+pub(super) fn unit_gc_lock_path(pkg_dir: &Path, unit_dir: &Path) -> Option<PathBuf> {
+    Some(pkg_dir.join(unit_gc_lock_name(unit_dir.file_name()?)))
+}
+
+/// Whether `name` is a GC lock file (package-level or per-unit) inside `build/<pkg>/`.
+pub(super) fn is_gc_lock_file(name: &OsStr) -> bool {
+    name == GC_LOCK_FILE
+        || name
+            .to_str()
+            .is_some_and(|s| s.starts_with('.') && s.ends_with(UNIT_GC_LOCK_SUFFIX))
+}
 
 /// A struct to store the lock handles for build units during compilation.
 pub struct LockManager {
@@ -52,19 +84,25 @@ impl LockManager {
 
         if !crate::workspace::features::is_fork_defaults_opt_out() {
             // Dirty units release their write lock while queued. Keep GC away
-            // until all jobs finish, using a lock outside the removable unit.
-            let pkg_dir = key.0.parent().unwrap().parent().unwrap().to_path_buf();
-            let mut gc_locks = self.gc_locks.lock().unwrap();
-            if let Entry::Vacant(entry) = gc_locks.entry(pkg_dir) {
-                let fs = Filesystem::new(entry.key().clone());
-                let lock = open_current_lock(|| {
-                    fs.open_ro_shared_create(
-                        GC_LOCK_FILE,
-                        build_runner.bcx.gctx,
-                        "package build directory",
-                    )
-                })?;
-                entry.insert(lock);
+            // from this specific unit until all jobs finish, using a sibling
+            // lock outside the removable unit directory so other stale hashes
+            // of the same package can still be collected concurrently.
+            let unit_dir = key.0.parent().unwrap();
+            let pkg_dir = unit_dir.parent().unwrap().to_path_buf();
+            if let Some(gc_lock_path) = unit_gc_lock_path(&pkg_dir, unit_dir) {
+                let lock_name = unit_gc_lock_name(unit_dir.file_name().unwrap());
+                let mut gc_locks = self.gc_locks.lock().unwrap();
+                if let Entry::Vacant(entry) = gc_locks.entry(gc_lock_path) {
+                    let fs = Filesystem::new(pkg_dir);
+                    let lock = open_current_lock(|| {
+                        fs.open_ro_shared_create(
+                            &lock_name,
+                            build_runner.bcx.gctx,
+                            "unit build directory",
+                        )
+                    })?;
+                    entry.insert(lock);
+                }
             }
         }
 
@@ -90,6 +128,18 @@ impl LockManager {
         }
 
         Ok(key)
+    }
+
+    pub fn release_gc_lock(&self, key: &LockKey) {
+        let Some(unit_dir) = key.0.parent() else {
+            return;
+        };
+        let Some(pkg_dir) = unit_dir.parent() else {
+            return;
+        };
+        if let Some(gc_lock_path) = unit_gc_lock_path(pkg_dir, unit_dir) {
+            self.gc_locks.lock().unwrap().remove(&gc_lock_path);
+        }
     }
 
     pub fn release_gc_locks(&self) {
@@ -138,8 +188,10 @@ impl LockManager {
     /// build-dir shared between workspaces get a directory per fingerprint
     /// for this (see `compute_metadata`), so other readers of a unit not
     /// built for this Cargo only hold it while they check it themselves.
-    /// The one gap: two Cargos that run a build script there for the first
-    /// time at once, with different values of the variables it watches.
+    /// Two gaps are left: two Cargos that run a build script there for the
+    /// first time at once, with different values of the variables it watches,
+    /// and worktrees that build a shared workspace unit to different
+    /// fingerprints, for example with another linker.
     ///
     /// `on_wait` is told, once, what this waits for when it has to wait.
     #[instrument(skip(self, built_elsewhere, on_wait))]

@@ -37,6 +37,12 @@
 //!   content, or itself, into the hash. So the variants live side by side,
 //!   with those of every unit that depends on them, and checkouts that differ
 //!   do not rebuild each other's. The same goes for `bound` crates.
+//! * Until a script has run, nothing tells whether another checkout can use
+//!   its run. So the first Cargo to plan a run claims it, and a checkout that
+//!   plans it while that Cargo is still running gets a variant of its own (see
+//!   [`SharedUnits::claim`]). If both ran it in one directory, each would find
+//!   the crates the other built older than the script run they depend on, and
+//!   wait for the other to exit to build them again.
 //!
 //! Units of `rustdoc` keep the checkout in their hash: their output may
 //! depend on the checkout in ways Cargo does not see.
@@ -44,11 +50,11 @@
 
 use std::collections::hash_map::Entry;
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, TryLockError};
 use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Context as _;
 use cargo_util::paths;
@@ -57,8 +63,10 @@ use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 use crate::compiler::fingerprint::{self, LocalFingerprint};
+use crate::compiler::locking::is_current_lock;
 use crate::compiler::{BuildContext, CompileMode, Unit, UnitHash};
 use crate::util::GlobalContext;
+use crate::util::flock;
 use crate::util::{CargoResult, StableHasher, short_hash};
 use crate::workspace::{Package, PackageId, Target};
 use cargo_util::collections::{HashMap, HashSet};
@@ -328,19 +336,98 @@ fn set_windows_junction(link: &Path, target: &Path) -> std::io::Result<()> {
 }
 
 /// Locks an `--out-dir` link for the duration of a compile, so two checkouts
-/// sharing it do not repoint it under each other.
+/// sharing it do not repoint it, or change its [`link_deps`], under each other.
 pub fn lock_out_dir(link: &Path) -> CargoResult<fs::File> {
     let path = link.with_extension("lock");
     paths::create_dir_all(path.parent().expect("out-dir link has a parent"))?;
-    let file = fs::OpenOptions::new()
+    loop {
+        let file = open_out_dir_lock(&path)?;
+        flock::lock_exclusive(&file)
+            .with_context(|| format!("failed to lock `{}`", path.display()))?;
+        // GC may have removed the file while this waited for it.
+        if is_current_lock(&file, &path) {
+            return Ok(file);
+        }
+    }
+}
+
+/// [`lock_out_dir`] for GC: `None` while a compile holds it.
+fn try_lock_out_dir(link: &Path) -> CargoResult<Option<fs::File>> {
+    let path = link.with_extension("lock");
+    let file = open_out_dir_lock(&path)?;
+    let locked = flock::try_lock_exclusive(&file).is_ok() && is_current_lock(&file, &path);
+    Ok(locked.then_some(file))
+}
+
+fn open_out_dir_lock(path: &Path) -> CargoResult<fs::File> {
+    fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(&path)
-        .with_context(|| format!("failed to open `{}`", path.display()))?;
-    crate::util::flock::lock_exclusive(&file)
-        .with_context(|| format!("failed to lock `{}`", path.display()))?;
-    Ok(file)
+        .open(path)
+        .with_context(|| format!("failed to open `{}`", path.display()))
+}
+
+/// Removes an `--out-dir` link whose unit directory is gone, with its lock
+/// file.
+pub fn collect_out_dir_link(link: &Path) -> CargoResult<()> {
+    let Some(_lock) = try_lock_out_dir(link)? else {
+        return Ok(());
+    };
+    if link.is_symlink() && !link.exists() {
+        remove_out_dir_link(link)?;
+        fs::remove_file(link.with_extension("lock"))?;
+    }
+    Ok(())
+}
+
+/// The directory of [`link_deps`] for the unit with the `--out-dir` link
+/// `link`.
+pub fn dep_links_dir(link: &Path) -> PathBuf {
+    link.with_extension("deps")
+}
+
+/// The file in [`dep_links_dir`] that lists what was linked there.
+const LINKED: &str = ".cargo-linked";
+
+/// Makes `dir` hold hard links to `files`, and nothing else. The caller holds
+/// [`lock_out_dir`].
+pub fn link_deps(dir: &Path, files: &[PathBuf]) -> CargoResult<()> {
+    paths::create_dir_all(dir)?;
+    // First, so an interrupted Cargo leaves no link that is not listed.
+    paths::write(dir.join(LINKED), serde_json::to_vec(files)?)?;
+    let names = files
+        .iter()
+        .filter_map(|f| f.file_name())
+        .collect::<HashSet<_>>();
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        if name != LINKED && !names.contains(name.as_os_str()) {
+            paths::remove_file(dir.join(name))?;
+        }
+    }
+    for file in files {
+        let name = file.file_name().expect("an output has a name");
+        paths::link_or_copy(file, dir.join(name))?;
+    }
+    Ok(())
+}
+
+/// Removes the directory of [`link_deps`] if its `--out-dir` link or one of
+/// the files linked there is gone: it would keep the space of a collected unit
+/// in use. The next compile fills it again. Does nothing while one uses it.
+pub fn collect_dep_links(dir: &Path) -> CargoResult<()> {
+    let link = dir.with_extension("");
+    let Some(_lock) = try_lock_out_dir(&link)? else {
+        return Ok(());
+    };
+    let linked = fs::read(dir.join(LINKED))
+        .ok()
+        .and_then(|list| serde_json::from_slice::<Vec<PathBuf>>(&list).ok());
+    if !link.exists() || !linked.is_some_and(|files| files.iter().all(|f| f.exists())) {
+        paths::remove_dir_all(dir)?;
+    }
+    Ok(())
 }
 
 /// Identifies a checkout in `.cargo-checkout` and `.cargo-users` files.
@@ -364,6 +451,8 @@ pub struct SharedUnits {
     variants_dir: PathBuf,
     env_config: Arc<HashMap<String, OsString>>,
     targets: HashMap<(PackageId, Target), UnitContent>,
+    /// Locks on the build script runs this Cargo claimed, see [`Self::claim`].
+    claims: Mutex<HashMap<PathBuf, fs::File>>,
 }
 
 impl SharedUnits {
@@ -421,6 +510,7 @@ impl SharedUnits {
             variants_dir,
             env_config: Arc::clone(gctx.env_config()?),
             targets,
+            claims: Mutex::new(HashMap::default()),
         }))
     }
 
@@ -443,38 +533,121 @@ impl SharedUnits {
     }
 
     /// The `unit_id` of this checkout's variant of a content-keyed unit, given
-    /// the hash `id` of everything else it depends on.
-    pub fn variant_id(&self, unit: &Unit, mut id: UnitHash) -> UnitHash {
+    /// the hash `id` of everything else it depends on. `ran` tells whether the
+    /// build script run with a given `unit_id` has completed.
+    pub fn variant_id(
+        &self,
+        unit: &Unit,
+        mut id: UnitHash,
+        ran: &dyn Fn(UnitHash) -> bool,
+    ) -> UnitHash {
+        // An overridden script does not run.
+        let is_run = unit.mode.is_run_custom_build()
+            && !(unit.pkg.manifest().links()).is_some_and(|l| unit.links_overrides.contains_key(l));
         loop {
             let path = self.variant_path(id);
-            let Some(variant) = Variant::read(&path) else {
-                return id;
-            };
-            // Keeps it from being collected, see `build_dir_gc`.
-            let _ = filetime::set_file_mtime(&path, FileTime::now());
-            let ours = match &variant.inputs {
-                Some(inputs) => {
-                    let ours = hash_inputs(
-                        unit.pkg.root(),
-                        &inputs.files,
-                        &inputs.env,
-                        &self.env_config,
-                    );
-                    if ours == Some(inputs.hash) {
-                        return id;
-                    }
-                    ours
+            let own = mix(id, &self.checkout);
+            let variant = Variant::read(&path);
+            // Stay with a run this checkout made because another one had
+            // claimed `id`: moving to `id` now would build everything that
+            // depends on it again.
+            if is_run
+                && ran(own)
+                && !(variant.as_ref()).is_some_and(|v| v.checkout == self.checkout && ran(id))
+            {
+                let path = self.variant_path(own);
+                if Variant::read(&path)
+                    .is_some_and(|v| self.is_ours(&v, self.inputs_hash(unit, &v)))
+                {
+                    let _ = filetime::set_file_mtime(&path, FileTime::now());
+                    return own;
                 }
-                None if variant.checkout == self.checkout => return id,
-                None => None,
-            };
-            let mut hasher = StableHasher::new();
-            id.hash(&mut hasher);
-            match ours {
-                Some(ours) => ours.hash(&mut hasher),
-                None => self.checkout.hash(&mut hasher),
             }
-            id = UnitHash::new(Hasher::finish(&hasher));
+            if let Some(variant) = &variant {
+                // Keeps it from being collected, see `build_dir_gc`.
+                let _ = filetime::set_file_mtime(&path, FileTime::now());
+                let ours = self.inputs_hash(unit, variant);
+                if !self.is_ours(variant, ours) {
+                    id = match ours {
+                        Some(ours) => mix(id, ours),
+                        None => own,
+                    };
+                    continue;
+                }
+            }
+            if !is_run || (variant.is_some() && ran(id)) {
+                return id;
+            }
+            if !self.claim(&path) {
+                id = own;
+                continue;
+            }
+            // The last claimant may have run it since.
+            let unchanged =
+                Variant::read(&path).is_none_or(|v| self.is_ours(&v, self.inputs_hash(unit, &v)));
+            if unchanged {
+                return id;
+            }
+        }
+    }
+
+    /// The hash this checkout gives the inputs of `variant`, if they tell
+    /// whether it may use it.
+    fn inputs_hash(&self, unit: &Unit, variant: &Variant) -> Option<u64> {
+        let inputs = variant.inputs.as_ref()?;
+        hash_inputs(
+            unit.pkg.root(),
+            &inputs.files,
+            &inputs.env,
+            &self.env_config,
+        )
+    }
+
+    /// Whether this checkout, which gives the inputs of `variant` the hash
+    /// `ours`, may use it.
+    fn is_ours(&self, variant: &Variant, ours: Option<u64>) -> bool {
+        match &variant.inputs {
+            Some(inputs) => ours == Some(inputs.hash),
+            None => variant.checkout == self.checkout,
+        }
+    }
+
+    /// Claims the build script run whose variant is recorded at `path`, until
+    /// this build ends. `false` if another Cargo has claimed it.
+    ///
+    /// The claim is a file lock, so that of a Cargo that was killed or whose
+    /// script failed does not outlive it.
+    fn claim(&self, path: &Path) -> bool {
+        let path = path.with_extension("lock");
+        let mut claims = self.claims.lock().unwrap();
+        if claims.contains_key(&path) {
+            return true;
+        }
+        let _ = paths::create_dir_all(&self.variants_dir);
+        loop {
+            // Without the file, or locks, every Cargo uses the run.
+            let Ok(file) = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+            else {
+                return true;
+            };
+            match flock::try_lock_exclusive(&file) {
+                // `build_dir_gc` removes files that were not used for long.
+                Ok(()) if !is_current_lock(&file, &path) => continue,
+                Ok(()) => {
+                    let _ = filetime::set_file_mtime(&path, FileTime::now());
+                    claims.insert(path, file);
+                    return true;
+                }
+                Err(TryLockError::WouldBlock) => {
+                    debug!("{} is claimed by another Cargo", path.display());
+                    return false;
+                }
+                Err(TryLockError::Error(_)) => return true,
+            }
         }
     }
 
@@ -501,6 +674,26 @@ impl SharedUnits {
             Some(UNVERIFIED) => Reuse::Rebuild(marker),
             _ => Reuse::Content(Arc::clone(&content.files)),
         })
+    }
+
+    /// Whether a content-keyed unit in `unit_dir` has a `.cargo-checkout`
+    /// marker proving it was built cleanly and can be reused by `checkout`
+    /// after another concurrent Cargo finished compiling it.
+    pub fn marker_reusable(unit_dir: &Path, checkout: &str) -> bool {
+        let marker = unit_dir.join(MARKER);
+        let Ok(text) = fs::read_to_string(&marker) else {
+            return false;
+        };
+        let mut lines = text.lines();
+        let builder = lines.next().unwrap_or("");
+        if builder.is_empty() {
+            return false;
+        }
+        match lines.next() {
+            None => true,
+            Some(BOUND) => builder == checkout,
+            Some(UNVERIFIED) | Some(_) => false,
+        }
     }
 
     fn reuse_script_run(&self, unit: &Unit, id: UnitHash) -> Option<Reuse> {
@@ -553,6 +746,13 @@ impl SharedUnits {
             env_config: Arc::clone(&self.env_config),
         })
     }
+}
+
+fn mix(id: UnitHash, with: impl Hash) -> UnitHash {
+    let mut hasher = StableHasher::new();
+    id.hash(&mut hasher);
+    with.hash(&mut hasher);
+    UnitHash::new(Hasher::finish(&hasher))
 }
 
 /// The root of the Git checkout `ws_root` is in, or `ws_root` itself. A build
@@ -981,6 +1181,56 @@ mod tests {
             files(&test),
             ["Cargo.toml", "tests/t.rs", "tests/common/mod.rs"]
         );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn dep_links_follow_their_files_and_are_collected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let write = |unit: &str, name: &str| {
+            let file = tmp.path().join(unit).join(name);
+            paths::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, unit).unwrap();
+            file
+        };
+        let out = tmp.path().join("out");
+        fs::create_dir_all(&out).unwrap();
+        let link = tmp.path().join(OUT_LINKS_DIR).join("foo-1234");
+        point_out_dir(&link, &out).unwrap();
+        let dir = dep_links_dir(&link);
+        let read = |name: &str| fs::read_to_string(dir.join(name)).ok();
+
+        link_deps(&dir, &[write("1", "liba.rlib"), write("1", "libb.rlib")]).unwrap();
+        assert_eq!(read("liba.rlib").as_deref(), Some("1"));
+        assert_eq!(read("libb.rlib").as_deref(), Some("1"));
+
+        // Another version of one, and the other no longer used.
+        let a = write("2", "liba.rlib");
+        link_deps(&dir, std::slice::from_ref(&a)).unwrap();
+        assert_eq!(read("liba.rlib").as_deref(), Some("2"));
+        assert_eq!(read("libb.rlib"), None);
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("1/liba.rlib")).unwrap(),
+            "1"
+        );
+
+        // Kept while the unit is there; a copy elsewhere does not count.
+        fs::hard_link(&a, tmp.path().join("uplifted")).unwrap();
+        collect_dep_links(&dir).unwrap();
+        assert!(dir.exists());
+        fs::remove_file(&a).unwrap();
+        let lock = lock_out_dir(&link).unwrap();
+        collect_dep_links(&dir).unwrap();
+        assert!(dir.exists(), "a compile uses it");
+        drop(lock);
+        collect_dep_links(&dir).unwrap();
+        assert!(!dir.exists());
+
+        // Without the link, nothing uses it.
+        link_deps(&dir, &[write("3", "liba.rlib")]).unwrap();
+        remove_out_dir_link(&link).unwrap();
+        collect_dep_links(&dir).unwrap();
+        assert!(!dir.exists());
     }
 
     #[cfg(any(unix, windows))]

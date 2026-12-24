@@ -10,6 +10,7 @@ use super::config::write_config_at;
 use crate::prelude::*;
 
 mod help;
+mod missing_subcommand;
 
 fn cargo_process(s: &str) -> cargo_test_support::Execs {
     let mut p = crate::utils::cargo_process(s);
@@ -260,7 +261,7 @@ fn get_json() {
         .env("CARGO_ALIAS_BAR", "cat dog")
         .env("CARGO_BUILD_JOBS", "100")
         .with_stdout_data(
-            r#"
+            str![[r#"
 {
   "alias": {
     "foo": "abc --xyz",
@@ -295,8 +296,7 @@ fn get_json() {
     }
   }
 }
-
-"#
+"#]]
             .is_json(),
         )
         .with_stderr_data(str![[r#"
@@ -313,7 +313,7 @@ CARGO_HOME=[ROOT]/home/.cargo
         .cwd(&sub_folder.parent().unwrap())
         .masquerade_as_nightly_cargo(&["cargo-config"])
         .with_stdout_data(
-            r#"
+            str![[r#"
 {
   "alias": {
     "foo": "abc --xyz",
@@ -348,8 +348,7 @@ CARGO_HOME=[ROOT]/home/.cargo
     }
   }
 }
-  
-"#
+"#]]
             .is_json(),
         )
         .with_stderr_data(str![[r#"

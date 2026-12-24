@@ -275,6 +275,12 @@ impl<'a, 'gctx: 'a> CompilationFiles<'a, 'gctx> {
             && !unit.pkg.package_id().source_id().is_path()
     }
 
+    /// Whether `unit` is keyed by content (see `shared_units`): its directory
+    /// changes on every edit of it or a dependency.
+    pub fn is_content_keyed(&self, unit: &Unit) -> bool {
+        self.content_keyed.contains(unit)
+    }
+
     /// The build-dir root that the paths Cargo records for `unit` (dep-info,
     /// fingerprints, remaps) are relative to.
     pub fn unit_build_root(&self, unit: &Unit) -> PathBuf {

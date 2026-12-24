@@ -451,6 +451,12 @@ fn collect_superseded(
         "build.gc removed {} superseded units, {} bytes",
         removed.count, removed.bytes
     );
+    if removed.count > 0 {
+        for layout in files.layouts() {
+            let incremental = layout.build_dir().incremental();
+            collect_out_links(incremental.parent().expect("a profile's directory"));
+        }
+    }
     Ok(())
 }
 
@@ -593,7 +599,6 @@ fn collect(
                 candidates.push(Candidate::new(dir.clone(), *last_use));
             }
         }
-        remove_dangling_out_links(profile);
         for name in ["deps", ".fingerprint"] {
             let dir = profile.join(name);
             if dir.is_dir() {
@@ -650,6 +655,7 @@ fn collect(
 
     // Clean up orphaned per-unit GC lock files and drop empty package dirs.
     for profile in &profiles {
+        collect_out_links(profile);
         for pkg in read_dirs(&profile.join("build"))? {
             cleanup_orphan_gc_locks(&pkg);
             drop_empty_package(&pkg)?;
@@ -1028,7 +1034,7 @@ fn project_size(dir: &Path) -> u64 {
     {
         return size;
     }
-    let size = cargo_util::du(dir, &[]).unwrap_or(0);
+    let size = build_dir_size(dir);
     if cacheable {
         let _ = fs::write(&cache, size.to_string());
     }
@@ -1158,7 +1164,7 @@ fn remove_project(targets: &Path, dir: &Path, removed: &mut Removed) -> CargoRes
             Err(fs::TryLockError::Error(e)) => return Err(e.into()),
         }
     }
-    let size = cargo_util::du(dir, &[]).unwrap_or(0);
+    let size = build_dir_size(dir);
     let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let trash = targets.join(format!(".{name}{REMOVING_SUFFIX}{}", std::process::id()));
     debug!("build.gc removing idle project {}", dir.display());
@@ -1338,19 +1344,34 @@ fn remove_with_file(
     Ok(size)
 }
 
-/// Removes `--out-dir` links whose unit directory is gone, and their lock
-/// files.
-fn remove_dangling_out_links(profile: &Path) {
+/// Removes `--out-dir` links whose unit directory is gone, with their lock
+/// files, and hard links to libraries of units that are gone. Runs after the
+/// units were removed, as these links would keep their space in use.
+fn collect_out_links(profile: &Path) {
     let Ok(entries) = fs::read_dir(profile.join(OUT_LINKS_DIR)) else {
         return;
     };
-    for entry in entries.flatten() {
-        let link = entry.path();
-        if link.is_symlink() && !link.exists() {
-            let _ = shared_units::remove_out_dir_link(&link);
-            let _ = fs::remove_file(link.with_extension("lock"));
+    let entries = entries.flatten().map(|e| e.path()).collect::<Vec<_>>();
+    let is_deps = |p: &&PathBuf| p.extension().is_some_and(|e| e == "deps");
+    // The links last: their lock files go with them.
+    let deps = entries
+        .iter()
+        .filter(is_deps)
+        .map(|dir| (dir, shared_units::collect_dep_links(dir)));
+    let links = entries
+        .iter()
+        .filter(|p| p.is_symlink() && !p.exists())
+        .map(|link| (link, shared_units::collect_out_dir_link(link)));
+    for (path, result) in deps.chain(links) {
+        if let Err(e) = result {
+            debug!("build.gc failed to collect {}: {e:#}", path.display());
         }
     }
+}
+
+/// The size of a build-dir, without the hard links in [`OUT_LINKS_DIR`].
+fn build_dir_size(dir: &Path) -> u64 {
+    cargo_util::du(dir, &[&format!("!{OUT_LINKS_DIR}")]).unwrap_or(0)
 }
 
 /// The crate name of an `incremental/<crate>-<id>` directory.
@@ -2006,6 +2027,18 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         assert_eq!(over_limit, (vec![false, true, true], 1));
         assert_eq!(disk_full, (vec![false, false, false], 3));
+    }
+
+    #[test]
+    fn links_to_libraries_do_not_count_twice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let unit = tmp.path().join("debug/build/bar/1/out");
+        let links = tmp.path().join("debug").join(OUT_LINKS_DIR).join("t.deps");
+        fs::create_dir_all(&unit).unwrap();
+        fs::create_dir_all(&links).unwrap();
+        fs::write(unit.join("libbar.rlib"), "12345").unwrap();
+        fs::hard_link(unit.join("libbar.rlib"), links.join("libbar.rlib")).unwrap();
+        assert_eq!(build_dir_size(tmp.path()), 5);
     }
 
     #[test]

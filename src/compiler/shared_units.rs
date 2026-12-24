@@ -336,19 +336,98 @@ fn set_windows_junction(link: &Path, target: &Path) -> std::io::Result<()> {
 }
 
 /// Locks an `--out-dir` link for the duration of a compile, so two checkouts
-/// sharing it do not repoint it under each other.
+/// sharing it do not repoint it, or change its [`link_deps`], under each other.
 pub fn lock_out_dir(link: &Path) -> CargoResult<fs::File> {
     let path = link.with_extension("lock");
     paths::create_dir_all(path.parent().expect("out-dir link has a parent"))?;
-    let file = fs::OpenOptions::new()
+    loop {
+        let file = open_out_dir_lock(&path)?;
+        flock::lock_exclusive(&file)
+            .with_context(|| format!("failed to lock `{}`", path.display()))?;
+        // GC may have removed the file while this waited for it.
+        if is_current_lock(&file, &path) {
+            return Ok(file);
+        }
+    }
+}
+
+/// [`lock_out_dir`] for GC: `None` while a compile holds it.
+fn try_lock_out_dir(link: &Path) -> CargoResult<Option<fs::File>> {
+    let path = link.with_extension("lock");
+    let file = open_out_dir_lock(&path)?;
+    let locked = flock::try_lock_exclusive(&file).is_ok() && is_current_lock(&file, &path);
+    Ok(locked.then_some(file))
+}
+
+fn open_out_dir_lock(path: &Path) -> CargoResult<fs::File> {
+    fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(&path)
-        .with_context(|| format!("failed to open `{}`", path.display()))?;
-    crate::util::flock::lock_exclusive(&file)
-        .with_context(|| format!("failed to lock `{}`", path.display()))?;
-    Ok(file)
+        .open(path)
+        .with_context(|| format!("failed to open `{}`", path.display()))
+}
+
+/// Removes an `--out-dir` link whose unit directory is gone, with its lock
+/// file.
+pub fn collect_out_dir_link(link: &Path) -> CargoResult<()> {
+    let Some(_lock) = try_lock_out_dir(link)? else {
+        return Ok(());
+    };
+    if link.is_symlink() && !link.exists() {
+        remove_out_dir_link(link)?;
+        fs::remove_file(link.with_extension("lock"))?;
+    }
+    Ok(())
+}
+
+/// The directory of [`link_deps`] for the unit with the `--out-dir` link
+/// `link`.
+pub fn dep_links_dir(link: &Path) -> PathBuf {
+    link.with_extension("deps")
+}
+
+/// The file in [`dep_links_dir`] that lists what was linked there.
+const LINKED: &str = ".cargo-linked";
+
+/// Makes `dir` hold hard links to `files`, and nothing else. The caller holds
+/// [`lock_out_dir`].
+pub fn link_deps(dir: &Path, files: &[PathBuf]) -> CargoResult<()> {
+    paths::create_dir_all(dir)?;
+    // First, so an interrupted Cargo leaves no link that is not listed.
+    paths::write(dir.join(LINKED), serde_json::to_vec(files)?)?;
+    let names = files
+        .iter()
+        .filter_map(|f| f.file_name())
+        .collect::<HashSet<_>>();
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        if name != LINKED && !names.contains(name.as_os_str()) {
+            paths::remove_file(dir.join(name))?;
+        }
+    }
+    for file in files {
+        let name = file.file_name().expect("an output has a name");
+        paths::link_or_copy(file, dir.join(name))?;
+    }
+    Ok(())
+}
+
+/// Removes the directory of [`link_deps`] if its `--out-dir` link or one of
+/// the files linked there is gone: it would keep the space of a collected unit
+/// in use. The next compile fills it again. Does nothing while one uses it.
+pub fn collect_dep_links(dir: &Path) -> CargoResult<()> {
+    let link = dir.with_extension("");
+    let Some(_lock) = try_lock_out_dir(&link)? else {
+        return Ok(());
+    };
+    let linked = fs::read(dir.join(LINKED))
+        .ok()
+        .and_then(|list| serde_json::from_slice::<Vec<PathBuf>>(&list).ok());
+    if !link.exists() || !linked.is_some_and(|files| files.iter().all(|f| f.exists())) {
+        paths::remove_dir_all(dir)?;
+    }
+    Ok(())
 }
 
 /// Identifies a checkout in `.cargo-checkout` and `.cargo-users` files.
@@ -1102,6 +1181,56 @@ mod tests {
             files(&test),
             ["Cargo.toml", "tests/t.rs", "tests/common/mod.rs"]
         );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn dep_links_follow_their_files_and_are_collected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let write = |unit: &str, name: &str| {
+            let file = tmp.path().join(unit).join(name);
+            paths::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, unit).unwrap();
+            file
+        };
+        let out = tmp.path().join("out");
+        fs::create_dir_all(&out).unwrap();
+        let link = tmp.path().join(OUT_LINKS_DIR).join("foo-1234");
+        point_out_dir(&link, &out).unwrap();
+        let dir = dep_links_dir(&link);
+        let read = |name: &str| fs::read_to_string(dir.join(name)).ok();
+
+        link_deps(&dir, &[write("1", "liba.rlib"), write("1", "libb.rlib")]).unwrap();
+        assert_eq!(read("liba.rlib").as_deref(), Some("1"));
+        assert_eq!(read("libb.rlib").as_deref(), Some("1"));
+
+        // Another version of one, and the other no longer used.
+        let a = write("2", "liba.rlib");
+        link_deps(&dir, std::slice::from_ref(&a)).unwrap();
+        assert_eq!(read("liba.rlib").as_deref(), Some("2"));
+        assert_eq!(read("libb.rlib"), None);
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("1/liba.rlib")).unwrap(),
+            "1"
+        );
+
+        // Kept while the unit is there; a copy elsewhere does not count.
+        fs::hard_link(&a, tmp.path().join("uplifted")).unwrap();
+        collect_dep_links(&dir).unwrap();
+        assert!(dir.exists());
+        fs::remove_file(&a).unwrap();
+        let lock = lock_out_dir(&link).unwrap();
+        collect_dep_links(&dir).unwrap();
+        assert!(dir.exists(), "a compile uses it");
+        drop(lock);
+        collect_dep_links(&dir).unwrap();
+        assert!(!dir.exists());
+
+        // Without the link, nothing uses it.
+        link_deps(&dir, &[write("3", "liba.rlib")]).unwrap();
+        remove_out_dir_link(&link).unwrap();
+        collect_dep_links(&dir).unwrap();
+        assert!(!dir.exists());
     }
 
     #[cfg(any(unix, windows))]

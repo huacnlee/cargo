@@ -889,6 +889,173 @@ fn worktrees_share_incremental_caches() {
     assert_eq!(bar_dirs, 1);
 }
 
+/// The object files in the incremental cache of `krate`. rustc hard links the
+/// ones it reuses into the next session, so they keep their inode.
+#[cfg(target_os = "linux")]
+fn incremental_objects(krate: &str) -> std::collections::BTreeSet<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let incremental = shared_build_dir().join("debug/incremental");
+    glob::glob(&format!("{}/{krate}-*/*/*.o", incremental.display()))
+        .unwrap()
+        .map(|path| fs::metadata(path.unwrap()).unwrap().ino())
+        .collect()
+}
+
+/// `bar` depends on `baz`, and its tests on `bar` itself, and all have enough
+/// modules for several codegen units.
+#[cfg(target_os = "linux")]
+fn repo_with_tests_of_a_library() -> Project {
+    let modules = |body: &str| {
+        (0..8)
+            .map(|i| {
+                format!("pub mod m{i} {{ #[inline(never)] pub fn f() -> u32 {{ {body} }} }}\n")
+            })
+            .collect::<String>()
+    };
+    git::new("foo", |p| {
+        p.file(
+            "Cargo.toml",
+            r#"
+            [workspace]
+            members = ["bar", "baz", "mac"]
+            "#,
+        )
+        .file(
+            "bar/Cargo.toml",
+            r#"
+            [package]
+            name = "bar"
+            version = "0.1.0"
+            edition = "2021"
+
+            [features]
+            extra = []
+
+            [dependencies]
+            baz = { path = "../baz" }
+
+            [dev-dependencies]
+            bar = { path = ".", features = ["extra"] }
+            "#,
+        )
+        .file(
+            "bar/src/lib.rs",
+            &format!("{}#[test] fn t() {{}}\n", modules("baz::baz()")),
+        )
+        .file(
+            "bar/tests/t.rs",
+            &format!(
+                "{}#[test] fn t() {{ assert_eq!(m0::f(), EXPECTED) }}\nconst EXPECTED: u32 = 1;",
+                modules("bar::m0::f()")
+            ),
+        )
+        .file(
+            "baz/Cargo.toml",
+            r#"
+            [package]
+            name = "baz"
+            version = "0.1.0"
+            edition = "2021"
+
+            [dependencies]
+            mac = { path = "../mac" }
+            "#,
+        )
+        .file(
+            "baz/src/lib.rs",
+            "#[inline(never)] pub fn baz() -> u32 { mac::one!() }",
+        )
+        .file(
+            "mac/Cargo.toml",
+            r#"
+            [package]
+            name = "mac"
+            version = "0.1.0"
+            edition = "2021"
+
+            [lib]
+            proc-macro = true
+            "#,
+        )
+        .file(
+            "mac/src/lib.rs",
+            r#"
+            #[proc_macro]
+            pub fn one(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+                "1".parse().unwrap()
+            }
+            "#,
+        )
+    })
+}
+
+// rustc looks at where a library is in every codegen unit of an executable
+// with debuginfo, on targets that embed debugger scripts.
+#[cfg(target_os = "linux")]
+#[cargo_test]
+fn tests_are_not_codegened_again_after_an_edit_below() {
+    let p = repo_with_tests_of_a_library();
+    let test = |args: &str| {
+        fork_cargo(&p, args)
+            .env("CARGO_INCREMENTAL", "1")
+            .env("CARGO_PROFILE_DEV_DEBUG", "1")
+            .run()
+    };
+    test("test -p bar --no-run");
+    let unit_tests = incremental_objects("bar");
+    let integration_tests = incremental_objects("t");
+    assert!(unit_tests.len() >= 16, "{unit_tests:?}");
+    assert!(integration_tests.len() >= 8, "{integration_tests:?}");
+
+    // A direct and an indirect dependency, and a proc macro.
+    for (file, contents) in [
+        (
+            "bar/src/lib.rs",
+            p.read_file("bar/src/lib.rs")
+                .replacen("{ baz::baz() }", "{ baz::baz() + 1 }", 1),
+        ),
+        (
+            "baz/src/lib.rs",
+            "#[inline(never)] pub fn baz() -> u32 { mac::one!() + 1 }".to_string(),
+        ),
+        (
+            "mac/src/lib.rs",
+            p.read_file("mac/src/lib.rs").replace("\"1\"", "\"2\""),
+        ),
+    ] {
+        let unit_tests = incremental_objects("bar");
+        let integration_tests = incremental_objects("t");
+        p.change_file(file, &contents);
+        test("test -p bar --no-run");
+        // The lib and its tests each codegen the edited module, and the tests
+        // their list of tests.
+        let again = incremental_objects("bar").difference(&unit_tests).count();
+        assert!(again <= 4, "{file}: {again} of {}", unit_tests.len());
+        let again = incremental_objects("t")
+            .difference(&integration_tests)
+            .count();
+        assert_eq!(again, 0, "{file}: of {}", integration_tests.len());
+
+        // No link keeps a library in use whose unit is gone.
+        let out_links = shared_build_dir().join("debug/.out");
+        for list in glob::glob(&format!("{}/*.deps/.cargo-linked", out_links.display())).unwrap() {
+            let list = fs::read_to_string(list.unwrap()).unwrap();
+            let files: Vec<PathBuf> = serde_json::from_str(&list).unwrap();
+            assert!(!files.is_empty());
+            for file in files {
+                assert!(file.exists(), "{}", file.display());
+            }
+        }
+    }
+
+    // The tests run what was built last: 2 (macro) + 1 (baz) + 1 (bar).
+    p.change_file(
+        "bar/tests/t.rs",
+        &p.read_file("bar/tests/t.rs").replace("u32 = 1", "u32 = 4"),
+    );
+    test("test -p bar");
+}
+
 #[cargo_test]
 fn stable_crates_cannot_use_features() {
     if cargo_test_support::is_nightly() {

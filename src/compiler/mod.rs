@@ -572,6 +572,7 @@ fn rustc(
             None => None,
         };
 
+        output_options.remove_old_cache();
         state.running(&rustc);
         let timestamp = paths::set_invocation_time(&timestamp_file)?;
         if let Some(sbom) = sbom {
@@ -1350,6 +1351,7 @@ fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<W
                 paths::remove_dir_all(&crate_dir)?;
             }
         };
+        output_options.remove_old_cache();
         state.running(&rustdoc);
         let timestamp = paths::set_invocation_time(&timestamp_file)?;
 
@@ -2397,8 +2399,6 @@ struct OutputOptions {
 impl OutputOptions {
     fn for_dirty(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> OutputOptions {
         let path = build_runner.files().message_cache_path(unit);
-        // Remove old cache, ignore ENOENT, which is the common case.
-        drop(fs::remove_file(&path));
         let cache_cell = Some((path, OnceCell::new()));
 
         let show_diagnostics = true;
@@ -2411,6 +2411,18 @@ impl OutputOptions {
             show_diagnostics,
             warnings_seen: 0,
             errors_seen: 0,
+        }
+    }
+
+    /// Removes the messages cached by an earlier build of the unit.
+    ///
+    /// Call this right before the compiler runs, not when planning the build:
+    /// until the unit is locked for that, another Cargo may have just built it
+    /// and be about to replay its messages.
+    fn remove_old_cache(&self) {
+        if let Some((path, _)) = &self.cache_cell {
+            // Ignore ENOENT, which is the common case.
+            drop(fs::remove_file(path));
         }
     }
 

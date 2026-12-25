@@ -1447,6 +1447,98 @@ fn parallel_builds_of_shared_workspace_units_do_not_deadlock() {
     }
 }
 
+/// A Cargo that finds a crate dirty, but reuses it because another Cargo built
+/// it meanwhile, must not drop the warnings that one cached: it shows them
+/// itself, and so does every later build.
+#[cargo_test]
+#[cfg(unix)]
+fn warnings_of_a_crate_built_by_another_cargo_are_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    let p = git::new("ws", |p| {
+        p.file(
+            "Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2015\"\n\
+             [dependencies]\na = { path = \"a\" }\n\
+             [workspace]\n",
+        )
+        .file("src/lib.rs", "extern crate a;")
+        .file("a/Cargo.toml", &basic_lib_manifest("a"))
+        .file("a/src/lib.rs", "fn never_called() {}")
+    });
+    let repo = git2::Repository::open(p.root()).unwrap();
+    let wt = paths::root().join("ws-wt");
+    repo.worktree("ws-wt", &wt, Some(&git2::WorktreeAddOptions::new()))
+        .unwrap();
+
+    // Compiles `a` only once told to.
+    let started = paths::root().join("started");
+    let go = paths::root().join("go");
+    let wrapper = paths::root().join("rustc.sh");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n\
+             case \"$*\" in *\"--crate-name a \"*)\n\
+             touch '{}'\n\
+             while [ ! -e '{}' ]; do sleep 0.05; done;;\n\
+             esac\n\
+             exec \"$@\"\n",
+            started.display(),
+            go.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let logs = ["one", "two"].map(|name| paths::root().join(format!("{name}.log")));
+    let spawn = |dir: &Path, log: &Path| {
+        fork_cargo(&p, "build")
+            .build_command()
+            .current_dir(dir)
+            .env("RUSTC_WRAPPER", &wrapper)
+            .stdout(std::process::Stdio::null())
+            .stderr(fs::File::create(log).unwrap())
+            .spawn()
+            .unwrap()
+    };
+    let wait_until = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !done() {
+            if Instant::now() > deadline {
+                // Let the builds end.
+                fs::write(&go, "").unwrap();
+                print_log_tails(&[("one", logs[0].clone()), ("two", logs[1].clone())]);
+                panic!("timed out waiting until {what}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let mut one = spawn(&p.root(), &logs[0]);
+    wait_until("the first Cargo compiles `a`", &|| started.exists());
+    let mut two = spawn(&wt, &logs[1]);
+    wait_until("the second Cargo waits for `a`", &|| {
+        fs::read_to_string(&logs[1]).is_ok_and(|log| log.contains("waiting for file lock on a "))
+    });
+    fs::write(&go, "").unwrap();
+    assert!(one.wait().unwrap().success());
+    assert!(two.wait().unwrap().success());
+
+    for log in &logs {
+        let log = fs::read_to_string(log).unwrap();
+        assert!(log.contains("`never_called` is never used"), "{log}");
+    }
+    fork_cargo(&p, "build")
+        .cwd(wt)
+        .env("RUSTC_WRAPPER", &wrapper)
+        .with_stderr_contains("[WARNING] function `never_called` is never used")
+        .with_stderr_contains("[FRESH] a [..]")
+        .arg("-v")
+        .run();
+}
+
 /// Two worktrees build the workspace crates `x` and `y` at the same time, in
 /// opposite orders: one builds `x` before `y`, the other `y` before `x`. Each
 /// holds the crate it built until it exits, so if it could not be used by the

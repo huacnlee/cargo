@@ -1541,6 +1541,8 @@ fn calculate(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult
         let id = files.metadata(unit).unit_id();
         s.reuse(unit, id, &files.build_unit_dir(unit))
     });
+    // An overridden build script never runs, so it has no record to check.
+    let reuse = reuse.filter(|_| !fingerprint.outputs.is_empty());
     match reuse {
         Some(Reuse::Rebuild(marker)) => {
             fingerprint.fs_status = FsStatus::StaleItem(StaleItem::MissingFile { path: marker });

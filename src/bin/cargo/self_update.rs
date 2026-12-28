@@ -445,19 +445,63 @@ fn extract(archive: &Path, into: &Path) -> CargoResult<()> {
 }
 
 #[cfg(windows)]
+const DEFAULT_SYSTEM_TAR: &str = r"C:\Windows\System32\tar.exe";
+
+#[cfg(windows)]
+fn resolve_system_tar(roots: &[Option<std::ffi::OsString>], default_path: &Path) -> PathBuf {
+    for root in roots.iter().flatten() {
+        if root.is_empty() {
+            continue;
+        }
+        let candidate = PathBuf::from(root).join("System32").join("tar.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    if default_path.is_file() {
+        return default_path.to_path_buf();
+    }
+    PathBuf::from("tar")
+}
+
+#[cfg(windows)]
+#[allow(clippy::disallowed_methods)] // Runs without a `GlobalContext`.
 fn extract(archive: &Path, into: &Path) -> CargoResult<()> {
-    // Windows 10 and later ship bsdtar, which reads zip files.
-    let status = no_window(&mut Command::new("tar"))
+    let tar_exe = resolve_system_tar(
+        &[env::var_os("SystemRoot"), env::var_os("WINDIR")],
+        Path::new(DEFAULT_SYSTEM_TAR),
+    );
+    extract_with_tar(archive, into, &tar_exe)
+}
+
+#[cfg(windows)]
+fn extract_with_tar(archive: &Path, into: &Path, tar_exe: &Path) -> CargoResult<()> {
+    // Windows 10 and later ship bsdtar in System32, which reads zip files. GNU
+    // tar from Git/MSYS2 on PATH cannot read zip and treats drive letters (`D:`)
+    // as remote hosts, so resolve System32 first and pass a relative name.
+    let work = archive
+        .parent()
+        .context("archive has no parent directory")?;
+    let name = archive.file_name().context("archive has no file name")?;
+    let output = no_window(&mut Command::new(tar_exe))
+        .current_dir(work)
         .arg("-xf")
-        .arg(archive)
+        .arg(name)
         .arg("-C")
         .arg(into)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    if !status.success() {
-        bail!("tar could not extract {}", archive.display());
+        .stderr(Stdio::piped())
+        .output()
+        .with_context(|| format!("running {}", tar_exe.display()))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let detail = detail.trim();
+        bail!(
+            "tar could not extract {} ({status}): {detail}",
+            archive.display(),
+            status = output.status,
+        );
     }
     Ok(())
 }
@@ -810,5 +854,314 @@ mod tests {
         let fg_log = fs::read_to_string(&log_path).unwrap();
         assert!(fg_log.ends_with(" updated 0.103.0-1 -> 0.103.0-2\n"));
         assert!(stamp_path.exists());
+    }
+
+    #[cfg(windows)]
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    #[cfg(windows)]
+    fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        const UTF8_FLAG: u16 = 0x0800;
+        const DOS_DATE_1980_01_01: u16 = 0x0021;
+
+        let mut out = Vec::new();
+        let mut central_dir = Vec::new();
+
+        for &(name, data) in entries {
+            let name_bytes = name.as_bytes();
+            let name_len = u16::try_from(name_bytes.len()).expect("entry name fits in u16");
+            let data_len = u32::try_from(data.len()).expect("entry data fits in u32");
+            let local_offset = u32::try_from(out.len()).expect("zip offset fits in u32");
+            let crc = crc32(data);
+
+            // Local file header (STORE, method = 0).
+            out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&UTF8_FLAG.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // compression: STORE
+            out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            out.extend_from_slice(&DOS_DATE_1980_01_01.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&data_len.to_le_bytes()); // compressed size
+            out.extend_from_slice(&data_len.to_le_bytes()); // uncompressed size
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            // Central directory file header.
+            central_dir.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+            central_dir.extend_from_slice(&20u16.to_le_bytes()); // version made by
+            central_dir.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            central_dir.extend_from_slice(&UTF8_FLAG.to_le_bytes());
+            central_dir.extend_from_slice(&0u16.to_le_bytes()); // compression: STORE
+            central_dir.extend_from_slice(&0u16.to_le_bytes()); // mod time
+            central_dir.extend_from_slice(&DOS_DATE_1980_01_01.to_le_bytes());
+            central_dir.extend_from_slice(&crc.to_le_bytes());
+            central_dir.extend_from_slice(&data_len.to_le_bytes());
+            central_dir.extend_from_slice(&data_len.to_le_bytes());
+            central_dir.extend_from_slice(&name_len.to_le_bytes());
+            central_dir.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            central_dir.extend_from_slice(&0u16.to_le_bytes()); // comment len
+            central_dir.extend_from_slice(&0u16.to_le_bytes()); // disk number start
+            central_dir.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            central_dir.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+            central_dir.extend_from_slice(&local_offset.to_le_bytes());
+            central_dir.extend_from_slice(name_bytes);
+        }
+
+        let cd_offset = u32::try_from(out.len()).expect("central dir offset fits in u32");
+        let cd_size = u32::try_from(central_dir.len()).expect("central dir size fits in u32");
+        let entry_count = u16::try_from(entries.len()).expect("entry count fits in u16");
+        out.extend_from_slice(&central_dir);
+
+        // End of central directory record.
+        out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // disk number
+        out.extend_from_slice(&0u16.to_le_bytes()); // cd start disk
+        out.extend_from_slice(&entry_count.to_le_bytes());
+        out.extend_from_slice(&entry_count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+
+        out
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_resolve_system_tar_fallback_matrix() {
+        use std::ffi::OsString;
+
+        let tmp = tempfile::tempdir().unwrap();
+
+        let sys_root_valid = tmp.path().join("sys_root");
+        let sys_root_tar = sys_root_valid.join("System32").join("tar.exe");
+        fs::create_dir_all(sys_root_tar.parent().unwrap()).unwrap();
+        fs::write(&sys_root_tar, b"fake-sysroot-tar").unwrap();
+
+        let sys_root_dir_as_tar = tmp.path().join("sys_root_dir_as_tar");
+        fs::create_dir_all(sys_root_dir_as_tar.join("System32").join("tar.exe")).unwrap();
+
+        let windir_valid = tmp.path().join("windir");
+        let windir_tar = windir_valid.join("System32").join("tar.exe");
+        fs::create_dir_all(windir_tar.parent().unwrap()).unwrap();
+        fs::write(&windir_tar, b"fake-windir-tar").unwrap();
+
+        let default_tar = tmp
+            .path()
+            .join("default_windows")
+            .join("System32")
+            .join("tar.exe");
+        fs::create_dir_all(default_tar.parent().unwrap()).unwrap();
+        fs::write(&default_tar, b"fake-default-tar").unwrap();
+
+        let missing_root = tmp.path().join("missing_root");
+        let missing_windir = tmp.path().join("missing_windir");
+        let missing_default = tmp
+            .path()
+            .join("missing_default")
+            .join("System32")
+            .join("tar.exe");
+
+        let sys_root_cases: [(&str, Option<OsString>, bool); 5] = [
+            ("none", None, false),
+            ("empty", Some(OsString::new()), false),
+            ("missing", Some(missing_root.into_os_string()), false),
+            (
+                "dir_not_file",
+                Some(sys_root_dir_as_tar.into_os_string()),
+                false,
+            ),
+            ("valid", Some(sys_root_valid.into_os_string()), true),
+        ];
+        let windir_cases: [(&str, Option<OsString>, bool); 4] = [
+            ("none", None, false),
+            ("empty", Some(OsString::new()), false),
+            ("missing", Some(missing_windir.into_os_string()), false),
+            ("valid", Some(windir_valid.into_os_string()), true),
+        ];
+        let default_cases: [(&str, &Path, bool); 2] = [
+            ("missing", &missing_default, false),
+            ("valid", &default_tar, true),
+        ];
+
+        for (sr_label, sr_val, sr_valid) in &sys_root_cases {
+            for (wd_label, wd_val, wd_valid) in &windir_cases {
+                for (def_label, def_path, def_valid) in &default_cases {
+                    let resolved = resolve_system_tar(&[sr_val.clone(), wd_val.clone()], def_path);
+                    let expected = if *sr_valid {
+                        sys_root_tar.clone()
+                    } else if *wd_valid {
+                        windir_tar.clone()
+                    } else if *def_valid {
+                        default_tar.clone()
+                    } else {
+                        PathBuf::from("tar")
+                    };
+                    assert_eq!(
+                        resolved, expected,
+                        "mismatch for SystemRoot={sr_label}, WINDIR={wd_label}, default={def_label}"
+                    );
+                    if *sr_valid || *wd_valid || *def_valid {
+                        assert!(
+                            resolved.is_absolute() && resolved.is_file(),
+                            "expected existing absolute path for SystemRoot={sr_label}, WINDIR={wd_label}, default={def_label}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Unit tests have no `GlobalContext`.
+    fn windows_host_resolves_system32_tar() {
+        let tar_exe = resolve_system_tar(
+            &[env::var_os("SystemRoot"), env::var_os("WINDIR")],
+            Path::new(DEFAULT_SYSTEM_TAR),
+        );
+        assert!(
+            tar_exe.is_absolute() && tar_exe.is_file(),
+            "expected an absolute existing System32 tar.exe on Windows, got {}",
+            tar_exe.display()
+        );
+        assert!(
+            tar_exe
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("tar.exe")),
+            "expected tar.exe, got {}",
+            tar_exe.display()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Unit tests have no `GlobalContext`.
+    fn windows_extract_surfaces_tar_stderr() {
+        let tar_exe = resolve_system_tar(
+            &[env::var_os("SystemRoot"), env::var_os("WINDIR")],
+            Path::new(DEFAULT_SYSTEM_TAR),
+        );
+        assert!(
+            tar_exe.is_absolute() && tar_exe.is_file(),
+            "expected an absolute existing System32 tar.exe, got {}",
+            tar_exe.display()
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let archive_dir = tmp.path().join("corrupt archive dir");
+        fs::create_dir_all(&archive_dir).unwrap();
+        let bad_zip = archive_dir.join("corrupt.zip");
+        fs::write(&bad_zip, b"not a zip archive").unwrap();
+        let into = tmp.path().join("out dir");
+        fs::create_dir(&into).unwrap();
+
+        for err in [
+            extract_with_tar(&bad_zip, &into, &tar_exe).unwrap_err(),
+            extract(&bad_zip, &into).unwrap_err(),
+        ] {
+            let msg = format!("{err:#}");
+            let prefix = format!("tar could not extract {} (", bad_zip.display());
+            assert!(msg.starts_with(&prefix), "unexpected error prefix: {msg}");
+            let rest = &msg[prefix.len()..];
+            let (status, detail) = rest
+                .split_once("): ")
+                .unwrap_or_else(|| panic!("missing status/stderr separator: {msg}"));
+            assert!(!status.trim().is_empty(), "exit status was empty: {msg}");
+            assert!(!detail.trim().is_empty(), "stderr detail was empty: {msg}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Unit tests have no `GlobalContext`.
+    fn windows_extract_real_entrypoint_handles_drive_spaces_and_multiple_files() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(b""), 0);
+
+        let tar_exe = resolve_system_tar(
+            &[env::var_os("SystemRoot"), env::var_os("WINDIR")],
+            Path::new(DEFAULT_SYSTEM_TAR),
+        );
+        assert!(
+            tar_exe.is_absolute() && tar_exe.is_file(),
+            "expected an absolute existing System32 tar.exe, got {}",
+            tar_exe.display()
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let archive_dir = tmp.path().join("dir with spaces").join("nested level");
+        fs::create_dir_all(&archive_dir).unwrap();
+        let zip_path = archive_dir.join("cargo-0.103.0-x86_64-pc-windows-msvc.zip");
+
+        let binary_payload: Vec<u8> = (0u8..=255).cycle().take(1024).collect();
+        let files: &[(&str, &[u8])] = &[
+            ("cargo.exe", &binary_payload),
+            ("empty.txt", b""),
+            ("nested/notes with spaces.txt", b"line 1\r\nline 2\n"),
+        ];
+        fs::write(&zip_path, make_zip(files)).unwrap();
+
+        let zip_display = zip_path.display().to_string();
+        assert!(
+            zip_path.is_absolute() && zip_display.contains(':') && zip_display.contains(' '),
+            "expected drive-letter path with spaces, got {zip_display}"
+        );
+
+        let into = tmp.path().join("extracted output dir");
+        fs::create_dir(&into).unwrap();
+        extract(&zip_path, &into).unwrap();
+
+        for &(rel, expected) in files {
+            let unpacked = into.join(rel);
+            assert_eq!(
+                fs::read(&unpacked).unwrap_or_else(|e| panic!("reading {rel}: {e}")),
+                expected,
+                "content mismatch for {rel}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Unit tests have no `GlobalContext`.
+    fn windows_extract_with_tar_deep_drive_space_path_uses_relative_name() {
+        let tar_exe = resolve_system_tar(
+            &[env::var_os("SystemRoot"), env::var_os("WINDIR")],
+            Path::new(DEFAULT_SYSTEM_TAR),
+        );
+        assert!(
+            tar_exe.is_absolute() && tar_exe.is_file(),
+            "expected an absolute existing System32 tar.exe, got {}",
+            tar_exe.display()
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let deep_dir = tmp
+            .path()
+            .join("level one")
+            .join("level two")
+            .join("level three");
+        fs::create_dir_all(&deep_dir).unwrap();
+        let zip_path = deep_dir.join("release archive.zip");
+        let payload = b"hello from deep path\n";
+        fs::write(&zip_path, make_zip(&[("hello.txt", payload)])).unwrap();
+
+        let into = tmp.path().join("target dir");
+        fs::create_dir(&into).unwrap();
+        extract_with_tar(&zip_path, &into, &tar_exe).unwrap();
+        assert_eq!(fs::read(into.join("hello.txt")).unwrap(), payload);
     }
 }

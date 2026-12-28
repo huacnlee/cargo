@@ -1047,10 +1047,10 @@ fn prepare_rustc(
     base.inherit_jobserver(&build_runner.jobserver);
     build_deps_args(&mut base, build_runner, unit, dep_links)?;
     add_cap_lints(build_runner.bcx, unit, &mut base);
-    // A nightly rustc can run its frontend on several threads, which helps
-    // most with large crates that otherwise keep a single core busy. Added
-    // before `RUSTFLAGS` so a `-Zthreads` there wins.
-    if let Some(threads) = frontend_threads(build_runner.bcx) {
+    // rustc can run its frontend on several threads, which helps most with
+    // large crates that otherwise keep a single core busy. Added before
+    // `RUSTFLAGS` so a `-Zthreads` there wins.
+    if let Some(threads) = frontend_threads(build_runner, unit) {
         base.arg(format!("-Zthreads={threads}"));
     }
     if let Some(args) = build_runner.bcx.extra_args_for(unit) {
@@ -1535,9 +1535,18 @@ fn add_error_format_and_color(build_runner: &BuildRunner<'_, '_>, cmd: &mut Proc
 /// Adds essential rustc flags and environment variables to the command to execute.
 /// Threads for rustc's parallel frontend, when the rustc in use supports it.
 /// `CARGO_RUSTC_THREADS` overrides the default; `1` disables it.
-fn frontend_threads(bcx: &BuildContext<'_, '_>) -> Option<usize> {
+///
+/// A stable rustc takes the flag only with `RUSTC_BOOTSTRAP=1`, which
+/// `build_base_args` already sets, with no `#![feature]` allowed, for the
+/// units it remaps. Those are the crates being worked on: dependencies build
+/// once and side by side, so they gain the least.
+fn frontend_threads(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<usize> {
+    if crate::workspace::features::is_fork_defaults_opt_out() {
+        return None;
+    }
+    let bcx = build_runner.bcx;
     if !matches!(bcx.rustc().version.pre.as_str(), "nightly" | "dev")
-        || crate::workspace::features::is_fork_defaults_opt_out()
+        && !build_runner.files().remap_cwd(unit)
     {
         return None;
     }

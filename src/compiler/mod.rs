@@ -495,6 +495,7 @@ fn rustc(
         s.record(unit, id, &files.build_unit_dir(unit))
     });
     let out_dir_link = build_runner.files().out_dir_link(unit);
+    let incremental_dir = incremental.then(|| build_runner.files().incremental_dir(unit));
     let sbom_files = build_runner.sbom_output_files(unit)?;
     let sbom = if !sbom_files.is_empty() {
         Some(build_sbom(build_runner, unit)?)
@@ -561,6 +562,13 @@ fn rustc(
             add_custom_flags(&mut rustc, &script_outputs, script_metadatas)?;
         }
 
+        // The link stays once a compile succeeded, so it also tells whether
+        // there is an incremental cache to start from.
+        let compiled_before = match (&out_dir_link, &incremental_dir) {
+            (Some(link), Some(_)) => link.symlink_metadata().is_ok(),
+            (None, Some(dir)) => dir.exists(),
+            (_, None) => false,
+        };
         // Held until rustc is done with the link.
         let _out_dir_lock = match &out_dir_link {
             Some(link) => {
@@ -576,7 +584,10 @@ fn rustc(
 
         let (_active, active) = ActiveRustc::start();
         if let Some(threads) = &frontend_threads {
-            rustc.arg(format!("-Zthreads={}", threads.share(active)));
+            rustc.arg(format!(
+                "-Zthreads={}",
+                threads.share(active, compiled_before)
+            ));
         }
 
         output_options.remove_old_cache();
@@ -650,6 +661,12 @@ fn rustc(
         if let Err(e) = result {
             if let Some(diagnostic) = failed_scrape_diagnostic {
                 state.warning(diagnostic);
+            }
+            if let Some(link) = &out_dir_link
+                && !compiled_before
+            {
+                // rustc keeps no incremental cache of a failed compile.
+                let _ = shared_units::remove_out_dir_link(link);
             }
 
             return Err(e);
@@ -1540,6 +1557,8 @@ struct FrontendThreads {
     /// The jobs units compiling at the same time divide between them, `None`
     /// to give `max` threads to every unit.
     shared_jobs: Option<usize>,
+    /// Whether the user chose the number, for every compile.
+    fixed: bool,
 }
 
 impl FrontendThreads {
@@ -1567,12 +1586,14 @@ impl FrontendThreads {
             Ok(n) => FrontendThreads {
                 max: n.parse().ok()?,
                 shared_jobs: None,
+                fixed: true,
             },
             Err(_) => FrontendThreads {
                 max: jobs.min(8),
                 // A compiler cache keys on the arguments, so they have to be
                 // the same every time.
                 shared_jobs: bcx.rustc().wrapper.is_none().then_some(jobs),
+                fixed: false,
             },
         };
         (threads.max > 1).then_some(threads)
@@ -1582,7 +1603,14 @@ impl FrontendThreads {
     /// included. While enough units compile to keep the machine busy, more
     /// threads only cost CPU time; a crate others wait for, and the last ones
     /// of a build, find few beside them and get up to `max`.
-    fn share(&self, active: usize) -> usize {
+    ///
+    /// One for a unit `compiled_before`: with an incremental cache most of the
+    /// front end is skipped, and the locks of a parallel one cost CPU time and
+    /// memory without making an edit compile faster.
+    fn share(&self, active: usize, compiled_before: bool) -> usize {
+        if compiled_before && !self.fixed {
+            return 1;
+        }
         match self.shared_jobs {
             Some(jobs) => (jobs / active.max(1)).clamp(1, self.max),
             None => self.max,
@@ -3124,14 +3152,17 @@ mod tests {
         let shared = FrontendThreads {
             max: 8,
             shared_jobs: Some(24),
+            fixed: false,
         };
-        let threads = [1, 3, 4, 6, 12, 24, 40].map(|active| shared.share(active));
+        let threads = [1, 3, 4, 6, 12, 24, 40].map(|active| shared.share(active, false));
         assert_eq!(threads, [8, 8, 6, 4, 2, 1, 1]);
+        assert_eq!(shared.share(1, true), 1);
 
         let fixed = FrontendThreads {
             max: 8,
             shared_jobs: None,
+            fixed: true,
         };
-        assert_eq!(fixed.share(24), 8);
+        assert_eq!(fixed.share(24, true), 8);
     }
 }

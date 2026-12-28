@@ -1083,28 +1083,66 @@ fn front_end_threads_follow_the_jobs() {
 
     // One crate compiles at a time here, so each gets all the jobs.
     fork_cargo(&p, "build -v -j4")
+        .env("CARGO_INCREMENTAL", "1")
         .with_stderr_contains("[RUNNING] `[..]--crate-name bar [..]-Zthreads=4[..]")
         .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=4[..]")
         .run();
 
+    // The first check has no incremental cache yet, unlike an edit.
+    fork_cargo(&p, "check -v -j4")
+        .env("CARGO_INCREMENTAL", "1")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=4[..]")
+        .run();
     p.change_file("src/main.rs", "fn main() { bar::bar(); bar::bar(); }");
+    fork_cargo(&p, "check -v -j4")
+        .env("CARGO_INCREMENTAL", "1")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=1[..]")
+        .run();
+    fork_cargo(&p, "build -v -j4")
+        .env("CARGO_INCREMENTAL", "1")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=1[..]")
+        .run();
+
+    // Nor is there one after a first compile that failed.
+    p.change_file("src/main.rs", "fn main() { bar::bar() + 1; }");
+    fork_cargo(&p, "test --no-run -v -j4")
+        .env("CARGO_INCREMENTAL", "1")
+        .with_status(101)
+        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=4[..]")
+        .run();
+    p.change_file("src/main.rs", "fn main() { bar::bar(); }");
+    fork_cargo(&p, "test --no-run -v -j4")
+        .env("CARGO_INCREMENTAL", "1")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=4[..]")
+        .run();
+
+    // Other flags of the user do not turn it off.
+    fork_cargo(&p, "rustc --release -v -j4 -- -Cdebuginfo=0")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=4[..]")
+        .run();
+}
+
+#[cargo_test]
+fn front_end_threads_can_be_chosen() {
+    let p = project().file("src/main.rs", "fn main() {}").build();
     fork_cargo(&p, "build -v -j1")
         .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]")
         .with_stderr_does_not_contain("[..]-Zthreads[..]")
         .run();
-
-    p.change_file("src/main.rs", "fn main() {}");
-    fork_cargo(&p, "build -v -j4")
+    fork_cargo(&p, "check -v -j4")
         .env("CARGO_RUSTC_THREADS", "1")
         .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]")
         .with_stderr_does_not_contain("[..]-Zthreads[..]")
         .run();
-
-    // Other flags of the user do not turn it off.
-    p.change_file("src/main.rs", "fn main() { let _a = 1; }");
-    fork_cargo(&p, "rustc -v -j4 -- -Cdebuginfo=0")
-        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=4[..]")
-        .run();
+    // For edits too.
+    for code in ["fn main() { let _a = 1; }", "fn main() { let _a = 2; }"] {
+        p.change_file("src/main.rs", code);
+        fork_cargo(&p, "check -v -j4")
+            .env("CARGO_RUSTC_THREADS", "3")
+            .env("CARGO_INCREMENTAL", "1")
+            .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=3[..]")
+            .run();
+    }
 }
 
 fn manifest_depending_on_bar() -> String {

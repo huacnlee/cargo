@@ -971,18 +971,16 @@ fn compute_metadata(
     // told apart by the checkout, or by the content of the package's files
     // (see `shared_units`). The content only goes into `unit_id`: keeping it
     // out of `-C metadata` keeps incremental compilation working across edits.
-    let mut content_hash = None;
-    if !unit.is_std && unit.pkg.package_id().source_id().is_path() {
-        if let Some(root) = bcx.ws.shared_build_dir_root() {
-            match build_runner
-                .shared_units
-                .as_ref()
-                .and_then(|s| s.content(unit))
-            {
-                Some(content) => content_hash = Some(content.hash),
-                None => root.hash(&mut shared_hasher),
-            }
-        }
+    let shared = build_runner
+        .shared_units
+        .as_ref()
+        .filter(|_| unit.is_local());
+    let content_hash = shared.and_then(|s| s.content(unit)).map(|c| c.hash);
+    if unit.is_local()
+        && content_hash.is_none()
+        && let Some(root) = bcx.ws.shared_build_dir_root()
+    {
+        root.hash(&mut shared_hasher);
     }
 
     let ws_root = if unit.is_std {
@@ -990,6 +988,10 @@ fn compute_metadata(
         // Pass the sysroot as workspace root so that we hash a relative path.
         // This avoids the metadata hash changing depending on where the user installed rustc.
         &bcx.target_data.get_info(unit.kind).unwrap().sysroot
+    } else if let Some(repo) = shared.and_then(|s| s.repo_root(unit)) {
+        // A repository-relative path can also occur relative to the workspace.
+        "repo-relative".hash(&mut shared_hasher);
+        repo
     } else {
         bcx.ws.root()
     };

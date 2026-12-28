@@ -515,6 +515,131 @@ fn worktrees_share_workspace_units() {
         .run();
 }
 
+fn nested_workspace(lib: &str) -> (Project, PathBuf) {
+    let (p, repo) = git::new_repo("foo", |p| {
+        p.file(
+            "Cargo.toml",
+            "[workspace]\nmembers = ['bar']\nresolver = '2'",
+        )
+        .file("bar/Cargo.toml", &basic_lib_manifest("bar"))
+        .file("bar/src/lib.rs", lib)
+        .file(
+            "guests/Cargo.toml",
+            "[workspace]\nmembers = ['app']\nresolver = '2'",
+        )
+        .file(
+            "guests/app/Cargo.toml",
+            r#"
+                [package]
+                name = "app"
+                version = "0.1.0"
+                edition = "2021"
+
+                [dependencies]
+                bar = { path = "../../bar" }
+            "#,
+        )
+        .file(
+            "guests/app/src/main.rs",
+            r#"fn main() { println!("{}", bar::VALUE); }"#,
+        )
+    });
+    let wt = paths::root().join("wt");
+    repo.worktree("wt", &wt, None).unwrap();
+    (p, wt)
+}
+
+#[cargo_test]
+fn worktrees_share_path_dependencies_across_workspaces() {
+    let (p, wt) = nested_workspace("pub const VALUE: &str = file!();");
+    let run = "run -v --manifest-path guests/Cargo.toml";
+    fork_cargo(&p, run).run();
+    fork_cargo(&p, run)
+        .cwd(&wt)
+        .with_stderr_contains("[FRESH] bar [..]")
+        .with_stderr_contains("[FRESH] app [..]")
+        .with_stdout_data("./src/lib.rs\n")
+        .run();
+
+    fs::write(wt.join("bar/src/lib.rs"), "pub const VALUE: u32 = 2;").unwrap();
+    fork_cargo(&p, run).cwd(&wt).with_stdout_data("2\n").run();
+    fork_cargo(&p, run)
+        .with_stderr_contains("[FRESH] bar [..]")
+        .with_stderr_contains("[FRESH] app [..]")
+        .with_stdout_data("./src/lib.rs\n")
+        .run();
+}
+
+#[cargo_test]
+fn worktrees_keep_checkout_bound_path_dependencies_across_workspaces() {
+    let (p, wt) = nested_workspace(r#"pub const VALUE: &str = env!("CARGO_MANIFEST_DIR");"#);
+    let run = "run --manifest-path guests/Cargo.toml";
+    fork_cargo(&p, run)
+        .with_stdout_data("[ROOT]/foo/bar\n")
+        .run();
+    fork_cargo(&p, run)
+        .cwd(&wt)
+        .with_stdout_data("[ROOT]/wt/bar\n")
+        .run();
+
+    // A file outside the package is not covered by its content hash.
+    write_both(
+        &p,
+        &wt,
+        "bar/src/lib.rs",
+        r#"pub const VALUE: &str = include_str!("../../data");"#,
+    );
+    p.change_file("data", "first");
+    fs::write(wt.join("data"), "second").unwrap();
+    fork_cargo(&p, run).with_stdout_data("first\n").run();
+    fork_cargo(&p, run)
+        .cwd(&wt)
+        .with_stdout_data("second\n")
+        .run();
+}
+
+#[cargo_test]
+fn worktrees_keep_absolute_source_paths_across_workspaces() {
+    let (p, wt) = nested_workspace("pub const VALUE: &str = file!();");
+    for (dir, expected) in [
+        (p.root(), "[ROOT]/foo/bar/src/lib.rs\n"),
+        (wt, "[ROOT]/wt/bar/src/lib.rs\n"),
+    ] {
+        fork_cargo(&p, "run --manifest-path guests/Cargo.toml")
+            .cwd(dir)
+            .env("RUSTFLAGS", "--remap-path-scope=debuginfo")
+            .with_stdout_data(expected)
+            .run();
+    }
+}
+
+#[cargo_test]
+fn worktrees_do_not_share_path_dependencies_in_nested_repositories() {
+    let (p, wt) = nested_workspace("pub const VALUE: u32 = 1;");
+    for dir in [p.root(), wt] {
+        git::init(&dir.join("bar"));
+        fork_cargo(&p, "build --manifest-path guests/Cargo.toml")
+            .cwd(dir)
+            .with_stderr_contains("[COMPILING] bar [..]")
+            .run();
+    }
+}
+
+#[cfg(unix)]
+#[cargo_test]
+fn worktrees_do_not_share_path_dependencies_through_escaping_symlinks() {
+    let (p, wt) = nested_workspace("pub const VALUE: u32 = 1;");
+    for (dir, name) in [(p.root(), "first"), (wt, "second")] {
+        let outside = paths::root().join(name);
+        fs::rename(dir.join("bar"), &outside).unwrap();
+        std::os::unix::fs::symlink(outside, dir.join("bar")).unwrap();
+        fork_cargo(&p, "build --manifest-path guests/Cargo.toml")
+            .cwd(dir)
+            .with_stderr_contains("[COMPILING] bar [..]")
+            .run();
+    }
+}
+
 /// Writes `file` in both checkouts.
 fn write_both(p: &Project, wt: &std::path::Path, file: &str, contents: &str) {
     fs::write(p.root().join(file), contents).unwrap();

@@ -1543,7 +1543,7 @@ fn warnings_of_a_crate_built_by_another_cargo_are_kept() {
 /// opposite orders: one builds `x` before `y`, the other `y` before `x`. Each
 /// holds the crate it built until it exits, so if it could not be used by the
 /// other, both would wait forever. `seed` runs in the first worktree before
-/// that. `linkers` are those of each worktree.
+/// that. `configs` is the `.cargo/config.toml` of each worktree.
 ///
 /// Returns both worktrees, with the arguments that built them.
 #[cfg(unix)]
@@ -1551,7 +1551,7 @@ fn build_worktrees_in_opposite_orders(
     script: Option<&str>,
     lib: &str,
     seed: Option<&str>,
-    linkers: [&str; 2],
+    configs: [&str; 2],
 ) -> (Project, [(PathBuf, &'static str); 2]) {
     use std::os::unix::fs::PermissionsExt;
 
@@ -1598,15 +1598,10 @@ fn build_worktrees_in_opposite_orders(
         fork_cargo(&p, seed).run();
     }
 
-    for (dir, linker) in [(p.root(), linkers[0]), (wt.clone(), linkers[1])] {
-        if !linker.is_empty() {
-            let host = cargo_test_support::rustc_host();
+    for (dir, config) in [(p.root(), configs[0]), (wt.clone(), configs[1])] {
+        if !config.is_empty() {
             fs::create_dir(dir.join(".cargo")).unwrap();
-            fs::write(
-                dir.join(".cargo/config.toml"),
-                format!("[target.{host}]\nlinker = \"{linker}\"\n"),
-            )
-            .unwrap();
+            fs::write(dir.join(".cargo/config.toml"), config).unwrap();
         }
     }
 
@@ -1748,7 +1743,203 @@ fn parallel_worktree_builds_with_generated_code_do_not_deadlock() {
 #[cargo_test]
 fn parallel_worktree_builds_with_another_linker_do_not_deadlock() {
     // Libraries are not linked, so the linkers need not exist.
-    build_worktrees_in_opposite_orders(None, "", None, ["one", "two"]);
+    let host = cargo_test_support::rustc_host();
+    let config = |linker| format!("[target.{host}]\nlinker = \"{linker}\"\n");
+    let configs = [&*config("one"), &*config("two")];
+    build_worktrees_in_opposite_orders(None, "", None, configs);
+}
+
+/// A stand-in for Clippy. Like Clippy, it runs rustc and adds what it read
+/// itself to the dep-info: its arguments, the `Cargo.toml` in the directory
+/// it runs in, which is the root of the workspace, and its configuration.
+#[cfg(unix)]
+fn clippy_driver() -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let driver = paths::root().join("clippy-driver");
+    fs::write(
+        &driver,
+        r##"#!/bin/sh
+"$@" || exit
+prev=
+for arg; do
+    case "$prev" in
+        --out-dir) out=$arg ;;
+        --crate-name) name=$arg ;;
+    esac
+    case "$arg" in extra-filename=*) extra=${arg#*=} ;; esac
+    prev=$arg
+done
+info="$out/$name$extra.d"
+[ -n "$out" ] && [ -f "$info" ] || exit 0
+files=Cargo.toml
+[ ! -f clippy.toml ] || files="$files $PWD/clippy.toml"
+sed "1s|\$| $files|" "$info" > "$info.tmp" && mv "$info.tmp" "$info"
+echo "# env-dep:CLIPPY_ARGS=$CLIPPY_ARGS" >> "$info"
+"##,
+    )
+    .unwrap();
+    fs::set_permissions(&driver, fs::Permissions::from_mode(0o755)).unwrap();
+    driver
+}
+
+/// The configuration that `cargo clippy -- {args}` amounts to.
+#[cfg(unix)]
+fn clippy_config(args: &str) -> String {
+    let driver = clippy_driver();
+    format!(
+        "[build]\nrustc-workspace-wrapper = \"{}\"\n[env]\nCLIPPY_ARGS = \"{args}\"\n",
+        driver.display()
+    )
+}
+
+/// Clippy warns about other things, so neither checkout can use what the
+/// other built.
+#[cfg(unix)]
+#[cargo_test]
+fn parallel_worktree_builds_with_other_clippy_arguments_do_not_deadlock() {
+    let configs = [&*clippy_config(""), &*clippy_config("-Dwarnings")];
+    let (p, builds) = build_worktrees_in_opposite_orders(None, "", None, configs);
+    for (dir, args) in builds {
+        fork_cargo(&p, args)
+            .cwd(dir)
+            .with_stderr_data(str![[r#"
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+            .run();
+    }
+}
+
+/// Clippy reads the `Cargo.toml` of the workspace, which is not in the
+/// packages it checks. Here both Cargos plan to build `x` and `y`, as each
+/// first waits in a crate of its own for the other to get there.
+#[cfg(unix)]
+#[cargo_test]
+fn parallel_worktree_builds_with_clippy_do_not_deadlock() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let p = git::new("ws", |mut p| {
+        p = p.file(
+            "Cargo.toml",
+            r#"
+            [workspace]
+            members = ["x", "ux", "y", "uy", "one", "one1", "one2", "two", "two1", "two2"]
+            resolver = "2"
+            "#,
+        );
+        // `one` and `two` have the most dependents, so they build first.
+        for (name, dep) in [
+            ("x", None),
+            ("ux", Some("x")),
+            ("y", None),
+            ("uy", Some("y")),
+            ("one", None),
+            ("one1", Some("one")),
+            ("one2", Some("one1")),
+            ("two", None),
+            ("two1", Some("two")),
+            ("two2", Some("two1")),
+        ] {
+            let mut manifest = basic_manifest(name, "0.1.0");
+            if let Some(dep) = dep {
+                manifest += &format!("[dependencies]\n{dep} = {{ path = \"../{dep}\" }}\n");
+            }
+            p = p
+                .file(format!("{name}/Cargo.toml"), &manifest)
+                .file(format!("{name}/src/lib.rs"), "");
+        }
+        p
+    });
+    let wt = paths::root().join("ws-wt");
+    git2::Repository::open(p.root())
+        .unwrap()
+        .worktree("ws-wt", &wt, Some(&git2::WorktreeAddOptions::new()))
+        .unwrap();
+
+    let wrapper = paths::root().join("handshake-rustc.sh");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+root=$(dirname "$0")
+case "$*" in
+    *"--crate-name one "*) touch "$root/one-planned"; other=two ;;
+    *"--crate-name two "*) touch "$root/two-planned"; other=one ;;
+    *"--crate-name x "* | *"--crate-name y "*) sleep 1 ;;
+esac
+tries=0
+while [ -n "$other" ] && [ ! -f "$root/$other-planned" ]; do
+    tries=$((tries + 1))
+    [ $tries -lt 1200 ] || exit 1
+    sleep 0.05
+done
+exec "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let driver = clippy_driver();
+    let log = |name: &str| paths::root().join(format!("{name}.log"));
+    let mut children = [
+        ("xy", p.root(), "check -j1 -p one2 -p ux -p y"),
+        ("yx", wt, "check -j1 -p two2 -p uy -p x"),
+    ]
+    .map(|(name, dir, args)| {
+        fork_cargo(&p, args)
+            .cwd(dir)
+            .env("RUSTC_WRAPPER", &wrapper)
+            .env("RUSTC_WORKSPACE_WRAPPER", &driver)
+            .env("CLIPPY_ARGS", "")
+            .env("CARGO_LOG", "cargo::compiler::locking=trace")
+            .build_command()
+            .stdout(std::process::Stdio::null())
+            .stderr(fs::File::create(log(name)).unwrap())
+            .spawn()
+            .unwrap()
+    });
+    wait_for_builds(&mut children, || {
+        print_log_tails(&[("xy", log("xy")), ("yx", log("yx"))]);
+    });
+}
+
+/// Clippy runs again when the files it reads change, and only then: another
+/// checkout with the same ones uses the first one's units.
+#[cfg(unix)]
+#[cargo_test]
+fn worktrees_share_clippy_units() {
+    let (p, wt) = repo_with_worktree("fn main() { bar::bar(); }");
+    let config = clippy_config("");
+    for dir in [p.root(), wt.clone()] {
+        fs::create_dir(dir.join(".cargo")).unwrap();
+        fs::write(dir.join(".cargo/config.toml"), &config).unwrap();
+    }
+    let check = |dir: &PathBuf, fresh: bool| {
+        let mut cargo = fork_cargo(&p, "check -p bar -v");
+        cargo.cwd(dir);
+        if fresh {
+            cargo.with_stderr_contains("[FRESH] bar v0.5.0 [..]");
+        } else {
+            cargo.with_stderr_contains("[CHECKING] bar v0.5.0 [..]");
+        }
+        cargo.run();
+    };
+    let clippy_toml = wt.join("clippy.toml");
+
+    check(&p.root(), false);
+    // Newer than the build, with the same content.
+    let manifest = fs::read(wt.join("Cargo.toml")).unwrap();
+    fs::write(wt.join("Cargo.toml"), manifest).unwrap();
+    check(&wt, true);
+
+    fs::write(&clippy_toml, "msrv = \"1.80\"").unwrap();
+    check(&wt, false);
+    check(&wt, true);
+    fs::write(&clippy_toml, "msrv = \"1.90\"").unwrap();
+    check(&wt, false);
+    check(&p.root(), true);
+    fs::remove_file(&clippy_toml).unwrap();
+    check(&wt, true);
 }
 
 /// Two worktrees build the same crate at the same time with other values of a

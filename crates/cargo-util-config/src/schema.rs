@@ -636,6 +636,9 @@ pub struct CargoBuildConfig {
     pub target: Option<BuildTargetConfig>,
     pub profile: Option<ProfileName>,
     pub jobs: Option<JobsConfig>,
+    /// Shared compiler memory budget for concurrent builds, e.g. "20 GiB",
+    /// "auto" (default), or "none" to disable admission control.
+    pub memory_budget: Option<String>,
     pub rustflags: Option<StringList>,
     pub rustdocflags: Option<StringList>,
     pub rustc_wrapper: Option<ConfigRootRelativeProgramPath>,

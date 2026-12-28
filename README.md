@@ -211,6 +211,10 @@ directories (2.3 GB and 0.4 GB) plus the shared dependencies (2.2 GB).
 - **Worktrees build at the same time.** Fine-grained locking is on. When two
   builds need the same dependency at once, one compiles it and the other
   reuses the result, showing `Blocking` while it waits.
+- **Concurrent builds share a compiler memory budget.** On macOS and Linux
+  the default is five eighths of RAM (20 GiB on a 32 GiB machine). Each
+  Cargo still uses its own jobserver. When the budget is full, new compilers
+  wait. Cache hits need no reservation.
 - **Less debug info in dev builds.** Line tables for workspace members, none
   for dependencies. A `debug` setting in your profile still wins.
 - **Metadata stored once on nightly.** An rlib normally carries a copy of its
@@ -224,6 +228,9 @@ All of these are defaults. To change one:
 
 ```toml
 # ~/.cargo/config.toml
+[build]
+memory-budget = "auto"  # or "20 GiB", "none"
+
 [build.gc]
 max-size = "auto"     # or "15 GiB", "none"
 shared-max-size = "50 GiB"  # shared dependencies; or "none"
@@ -239,6 +246,31 @@ enabled = true
 `CARGO_SHARE_WORKSPACE_UNITS=0` builds your crates per worktree;
 `CARGO_DEV_CRANELIFT=0` keeps LLVM on nightly; `CARGO_RUSTC_THREADS=1` makes
 the front end single-threaded.
+
+### Compiler memory across worktrees
+
+All builds with the same user home coordinate through file locks in
+`~/.cargo/targets/.memory`, even with different `CARGO_HOME` values. Separate
+Cargo homes still have separate artifact caches. Changing `build.memory-budget`
+or `-j` does not invalidate compiled crates. If concurrent builds specify
+different limits, a new job must fit both its own limit and those of the
+running jobs. `"none"` opts that invocation out. On other hosts, set an
+explicit size to enable scheduling.
+
+The budget estimates peak memory, so it cannot enforce an RSS ceiling.
+Cargo estimates a first build from the compilation mode and the Rust files
+already indexed for local targets. Larger measured peaks increase future
+reservations for that target and profile with 25% headroom. Under memory
+pressure, Cargo waits for active compilers to finish. A single compiler
+can always run alone, even when its estimate exceeds the budget. After a
+second of waiting, Cargo reports `Blocking` with the requested size.
+
+The reservation covers rustc (including Clippy and test compilation)
+and documentation builds through rustdoc. It ends when the compiler
+returns. Running build scripts, doctests and test executables have their
+own concurrency controls. In particular, a build script can start Cargo
+without holding memory its child needs. File locks are released on process
+exit. No scheduler daemon is needed.
 
 ---
 

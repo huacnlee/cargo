@@ -2292,3 +2292,74 @@ fn overridden_build_scripts_stay_fresh() {
             .run();
     }
 }
+
+/// Two unrelated projects with independent jobservers and Cargo homes must
+/// share a budget. Hold the first compiler until its peer reports waiting.
+#[cargo_test]
+#[cfg(unix)]
+fn compiler_memory_is_shared_across_projects_and_cargo_homes() {
+    let first = project()
+        .file("src/lib.rs", "")
+        .executable(
+            "wrapper.sh",
+            r#"#!/bin/sh
+set -eu
+case " $* " in
+    *" --crate-name foo "*|*" --crate-name bar "*) ;;
+    *) exec "$@" ;;
+esac
+if mkdir "$ROOT/owner" 2>/dev/null; then
+    n=0
+    until grep -q 'waiting for compiler memory' "$ROOT/$PEER.log" 2>/dev/null; do
+        n=$((n+1))
+        test "$n" -lt 1200 || exit 1
+        sleep 0.1
+    done
+    "$@"
+    touch "$ROOT/done"
+else
+    test -f "$ROOT/done" || exit 1
+    exec "$@"
+fi
+"#,
+        )
+        .build();
+    let second = project()
+        .at("bar")
+        .file("Cargo.toml", &basic_lib_manifest("bar"))
+        .file("src/lib.rs", "")
+        .build();
+    let log = |name: &str| paths::root().join(format!("{name}.log"));
+    let spawn = |p: &Project, args: &str, name: &str, peer: &str| {
+        let mut cmd = fork_cargo(p, args).build_command();
+        cmd.env("CARGO_HOME", paths::root().join(format!("{name}-home")))
+            .env("CARGO_BUILD_MEMORY_BUDGET", "1 MiB")
+            .env("RUSTC_WRAPPER", first.root().join("wrapper.sh"))
+            .env("ROOT", paths::root())
+            .env("PEER", peer)
+            .stderr(fs::File::create(log(name)).unwrap())
+            .spawn()
+            .unwrap()
+    };
+    let mut children = [
+        spawn(&first, "check -j1", "foo", "bar"),
+        spawn(&second, "build -j4", "bar", "foo"),
+    ];
+    wait_for_builds(&mut children, || {
+        print_log_tails(&[("foo", log("foo")), ("bar", log("bar"))]);
+    });
+}
+
+#[cargo_test]
+fn compiler_memory_budget_validates_sizes_and_can_be_disabled() {
+    let p = project().file("src/lib.rs", "").build();
+    fork_cargo(&p, "check")
+        .env("CARGO_BUILD_MEMORY_BUDGET", "0")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] `build.memory-budget` must be positive or `none`")
+        .run();
+    fork_cargo(&p, "check")
+        .env("CARGO_BUILD_MEMORY_BUDGET", "none")
+        .run();
+    assert!(!paths::home().join(".cargo/targets/.memory").exists());
+}

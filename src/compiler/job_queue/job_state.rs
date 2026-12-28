@@ -172,7 +172,7 @@ impl<'a, 'gctx> JobState<'a, 'gctx> {
 
     /// Shows that this job waits for another Cargo, so that a wait is not
     /// mistaken for compiling.
-    fn blocking(&self, what: String) {
+    pub(in crate::compiler) fn blocking(&self, what: String) {
         self.messages.push(Message::Blocking(what));
     }
 

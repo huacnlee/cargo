@@ -70,6 +70,7 @@ pub struct BuildRunner<'a, 'gctx> {
     pub build_scripts: HashMap<Unit, Arc<BuildScripts>>,
     /// Job server client to manage concurrency with other processes.
     pub jobserver: Client,
+    pub(super) memory: Option<super::memory::Budget>,
     /// "Primary" packages are the ones the user selected on the command-line
     /// with `-p` flags. If no flags are specified, then it is the defaults
     /// based on the current directory and the default workspace members.
@@ -146,6 +147,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             compiled: HashSet::default(),
             build_scripts: HashMap::default(),
             jobserver,
+            memory: super::memory::Budget::new(bcx.gctx)?,
             primary_packages: HashSet::default(),
             files: None,
             rmeta_required: HashSet::default(),

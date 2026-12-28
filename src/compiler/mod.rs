@@ -44,6 +44,7 @@ pub(crate) mod layout;
 mod links;
 mod locking;
 mod lto;
+mod memory;
 mod output_depinfo;
 mod output_sbom;
 pub mod rustdoc;
@@ -471,6 +472,7 @@ fn rustc(
     let package_id = unit.pkg.package_id();
     let target = Target::clone(&unit.target);
     let mode = unit.mode;
+    let memory = memory::Request::new(build_runner, unit);
     let capture_rusage = build_runner.bcx.capture_rusage();
 
     exec.init(build_runner, unit);
@@ -572,6 +574,7 @@ fn rustc(
             None => None,
         };
 
+        let permit = memory.map(|request| request.acquire(state)).transpose()?;
         output_options.remove_old_cache();
         state.running(&rustc);
         let timestamp = paths::set_invocation_time(&timestamp_file)?;
@@ -606,8 +609,11 @@ fn rustc(
                     &mut output_options,
                 )
             },
-            capture_rusage,
+            capture_rusage || permit.is_some(),
         );
+        if let Some(permit) = permit {
+            permit.finish(stats.peak_rss);
+        }
         let result = result
             .map_err(|e| {
                 if output_options.errors_seen == 0 {
@@ -636,7 +642,7 @@ fn rustc(
                 format!("could not compile {name}{errors}{warnings}")
             });
 
-        if let Some(peak_memory) = stats.peak_rss {
+        if capture_rusage && let Some(peak_memory) = stats.peak_rss {
             state.peak_memory(peak_memory);
         }
 
@@ -1282,6 +1288,7 @@ fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<W
     let timestamp_file = build_runner.files().timestamp_file(unit);
     let is_local = unit.is_local();
     let env_config = Arc::clone(build_runner.bcx.gctx.env_config()?);
+    let memory = memory::Request::new(build_runner, unit);
     let capture_rusage = build_runner.bcx.capture_rusage();
     let rustdoc_depinfo_enabled = build_runner.bcx.gctx.cli_unstable().rustdoc_depinfo;
 
@@ -1351,6 +1358,7 @@ fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<W
                 paths::remove_dir_all(&crate_dir)?;
             }
         };
+        let permit = memory.map(|request| request.acquire(state)).transpose()?;
         output_options.remove_old_cache();
         state.running(&rustdoc);
         let timestamp = paths::set_invocation_time(&timestamp_file)?;
@@ -1368,13 +1376,16 @@ fn rustdoc(build_runner: &mut BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<W
                 )
             },
             false,
-            capture_rusage,
+            capture_rusage || permit.is_some(),
         );
+        if let Some(permit) = permit {
+            permit.finish(stats.peak_rss);
+        }
         let result = result
             .map_err(verbose_if_simple_exit_code)
             .with_context(|| format!("could not document `{}`", name));
 
-        if let Some(peak_memory) = stats.peak_rss {
+        if capture_rusage && let Some(peak_memory) = stats.peak_rss {
             state.peak_memory(peak_memory);
         }
 

@@ -219,10 +219,11 @@ directories (2.3 GB and 0.4 GB) plus the shared dependencies (2.2 GB).
   less and dependencies take less space.
 - **The compiler's front end uses free cores.** Type checking and borrow
   checking of one crate run on up to 8 threads (`-Zthreads`), on nightly and
-  on stable from Rust 1.99. Crates that compile at the same time divide the
-  build's jobs (`-j`), so a wide build does not start more threads than it has
-  jobs for, and the large crates everything waits for get the most. The rule
-  is adapted from [whizzler](https://github.com/WhizzleWhizzle/whizzler). On
+  on stable from Rust 1.99. A crate gets its share of the build's jobs (`-j`)
+  when it starts: up to 8 when it compiles alone, as the large crates that
+  everything waits for often do, and one when many compile beside it. With a
+  `RUSTC_WRAPPER` the number does not change, so compiler caches still hit.
+  The idea is from [whizzler](https://github.com/WhizzleWhizzle/whizzler). On
   stable both flags go through `RUSTC_BOOTSTRAP=1` with no `#![feature]`
   allowed; if you set `RUSTC_BOOTSTRAP` yourself, neither is used.
 - **Cranelift on nightly.** `cargo build` compiles local crates with

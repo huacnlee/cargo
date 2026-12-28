@@ -1099,6 +1099,12 @@ fn front_end_threads_follow_the_jobs() {
         .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]")
         .with_stderr_does_not_contain("[..]-Zthreads[..]")
         .run();
+
+    // Other flags of the user do not turn it off.
+    p.change_file("src/main.rs", "fn main() { let _a = 1; }");
+    fork_cargo(&p, "rustc -v -j4 -- -Cdebuginfo=0")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=4[..]")
+        .run();
 }
 
 fn manifest_depending_on_bar() -> String {

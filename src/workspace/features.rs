@@ -1635,14 +1635,17 @@ pub fn uses_nightly_defaults(rustc_version: &semver::Version) -> bool {
         || (!is_fork_defaults_opt_out() && matches!(rustc_version.pre.as_str(), "dev" | "nightly"))
 }
 
-/// Whether this fork may pass `-Z` flags to every rustc of the build: always
-/// on nightly; on stable and beta with `RUSTC_BOOTSTRAP=1` and `-Zallow-features=`,
+/// Whether this fork may pass `-Z` flags to every rustc of the build. On
+/// stable and beta that takes `RUSTC_BOOTSTRAP=1`, with `-Zallow-features=`
 /// so no crate can use an unstable feature because of it. Not when the user
 /// sets `RUSTC_BOOTSTRAP`, whose crates need their features, nor on a rustc
 /// older than the flags were tested with.
 pub fn takes_unstable_flags(gctx: &GlobalContext, rustc_version: &semver::Version) -> bool {
     if matches!(rustc_version.pre.as_str(), "dev" | "nightly") {
         return true;
+    }
+    if is_fork_defaults_opt_out() {
+        return false;
     }
     let configured = gctx
         .env_config()

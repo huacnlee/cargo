@@ -354,9 +354,9 @@ impl TargetInfo {
                 // Enable -Zembed-metadata=no by default: an rlib then no
                 // longer carries a second copy of its `.rmeta`.
                 None => {
+                    let nightly = matches!(rustc.version.pre.as_str(), "nightly" | "dev");
                     !features::uses_nightly_defaults(&rustc.version)
-                        && (features::is_fork_defaults_opt_out()
-                            || !features::takes_unstable_flags(gctx, &rustc.version))
+                        && (nightly || !features::takes_unstable_flags(gctx, &rustc.version))
                 }
             };
 

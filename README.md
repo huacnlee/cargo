@@ -213,12 +213,20 @@ directories (2.3 GB and 0.4 GB) plus the shared dependencies (2.2 GB).
   reuses the result, showing `Blocking` while it waits.
 - **Less debug info in dev builds.** Line tables for workspace members, none
   for dependencies. A `debug` setting in your profile still wins.
-- **Metadata stored once on nightly.** An rlib normally carries a copy of its
-  `.rmeta`; on a nightly rustc it no longer does (`-Zembed-metadata=no`, as
-  upstream does for a nightly Cargo), about 30% off the shared dependencies.
-- **Cranelift on nightly.** `cargo build` compiles local crates with Cranelift
-  and runs the front end on up to 8 threads (`-Zthreads`). Tests and release
-  builds keep LLVM.
+- **Metadata stored once.** An rlib normally carries a copy of its `.rmeta`;
+  on nightly, and on stable from Rust 1.99, it no longer does
+  (`-Zembed-metadata=no`, as upstream does for a nightly Cargo). Builds write
+  less and dependencies take less space.
+- **The compiler's front end uses free cores.** Type checking and borrow
+  checking of one crate run on up to 8 threads (`-Zthreads`), on nightly and
+  on stable from Rust 1.99. Crates that compile at the same time divide the
+  build's jobs (`-j`), so a wide build does not start more threads than it has
+  jobs for, and the large crates everything waits for get the most. The rule
+  is adapted from [whizzler](https://github.com/WhizzleWhizzle/whizzler). On
+  stable both flags go through `RUSTC_BOOTSTRAP=1` with no `#![feature]`
+  allowed; if you set `RUSTC_BOOTSTRAP` yourself, neither is used.
+- **Cranelift on nightly.** `cargo build` compiles local crates with
+  Cranelift. Tests and release builds keep LLVM.
 
 All of these are defaults. To change one:
 

@@ -1096,11 +1096,13 @@ fn front_end_threads_follow_the_jobs() {
     p.change_file("src/main.rs", "fn main() { bar::bar(); bar::bar(); }");
     fork_cargo(&p, "check -v -j4")
         .env("CARGO_INCREMENTAL", "1")
-        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=1[..]")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]")
+        .with_stderr_does_not_contain("[..]-Zthreads[..]")
         .run();
     fork_cargo(&p, "build -v -j4")
         .env("CARGO_INCREMENTAL", "1")
-        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=1[..]")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]")
+        .with_stderr_does_not_contain("[..]-Zthreads[..]")
         .run();
 
     // Nor is there one after a first compile that failed.

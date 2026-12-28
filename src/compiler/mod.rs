@@ -584,10 +584,10 @@ fn rustc(
 
         let (_active, active) = ActiveRustc::start();
         if let Some(threads) = &frontend_threads {
-            rustc.arg(format!(
-                "-Zthreads={}",
-                threads.share(active, compiled_before)
-            ));
+            let threads = threads.share(active, compiled_before);
+            if threads > 1 {
+                rustc.arg(format!("-Zthreads={threads}"));
+            }
         }
 
         output_options.remove_old_cache();

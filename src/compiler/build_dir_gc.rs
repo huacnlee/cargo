@@ -1428,10 +1428,12 @@ fn build_dir_size(dir: &Path) -> u64 {
     cargo_util::du(dir, &[&format!("!{OUT_LINKS_DIR}")]).unwrap_or(0)
 }
 
-/// The crate name of an `incremental/<crate>-<id>` directory.
+/// The crate name of an `incremental/<crate>-<id>` directory. Since 1.102 rustc
+/// appends another part (`<crate>-<id>-main`), so split at the first `-`: a
+/// crate name has none.
 fn crate_name(dir: &Path) -> &str {
     let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    name.rsplit_once('-').map_or(name, |(krate, _)| krate)
+    name.split_once('-').map_or(name, |(krate, _)| krate)
 }
 
 fn has_package_content(dir: &Path) -> CargoResult<bool> {
@@ -1694,6 +1696,13 @@ mod tests {
         assert!(!over_budget2);
         assert!(!removed2.skipped_in_use);
         fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn crate_names_of_incremental_dirs() {
+        for dir in ["foo_bar-30u1mut28hxzd", "foo_bar-0pjkyhw6yr7ny-main"] {
+            assert_eq!(crate_name(&Path::new("incremental").join(dir)), "foo_bar");
+        }
     }
 
     #[test]

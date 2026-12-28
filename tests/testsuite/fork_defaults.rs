@@ -1070,6 +1070,102 @@ fn stable_crates_cannot_use_features() {
         .run();
 }
 
+/// Stable and nightly alike, for dependencies too.
+#[cargo_test]
+fn front_end_threads_follow_the_jobs() {
+    Package::new("bar", "1.0.0")
+        .file("src/lib.rs", "pub fn bar() {}")
+        .publish();
+    let p = project()
+        .file("Cargo.toml", &manifest_depending_on_bar())
+        .file("src/main.rs", "fn main() { bar::bar(); }")
+        .build();
+
+    // One crate compiles at a time here, so each gets all the jobs.
+    fork_cargo(&p, "build -v -j4")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name bar [..]-Zthreads=4[..]")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=4[..]")
+        .run();
+
+    p.change_file("src/main.rs", "fn main() { bar::bar(); bar::bar(); }");
+    fork_cargo(&p, "build -v -j1")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]")
+        .with_stderr_does_not_contain("[..]-Zthreads[..]")
+        .run();
+
+    p.change_file("src/main.rs", "fn main() {}");
+    fork_cargo(&p, "build -v -j4")
+        .env("CARGO_RUSTC_THREADS", "1")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]")
+        .with_stderr_does_not_contain("[..]-Zthreads[..]")
+        .run();
+}
+
+fn manifest_depending_on_bar() -> String {
+    format!(
+        "{}\n[dependencies]\nbar = \"1.0\"\n",
+        basic_manifest("foo", "0.1.0")
+    )
+}
+
+/// An rlib does not repeat its `.rmeta`, and rustc, rustdoc and the linker
+/// find the metadata in it.
+#[cargo_test]
+fn rlibs_do_not_carry_metadata() {
+    Package::new("bar", "1.0.0")
+        .file("src/lib.rs", "pub fn bar<T>(t: T) -> T { t }")
+        .publish();
+    let p = project()
+        .file("Cargo.toml", &manifest_depending_on_bar())
+        .file(
+            "src/lib.rs",
+            r#"
+            /// ```
+            /// assert_eq!(foo::foo(), 1);
+            /// ```
+            pub fn foo() -> u8 { bar::bar(1) }
+
+            #[test]
+            fn test() { assert_eq!(foo(), 1); }
+            "#,
+        )
+        .file("src/main.rs", "fn main() { println!(\"{}\", foo::foo()); }")
+        .build();
+
+    fork_cargo(&p, "run -v")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name bar [..]embed-metadata=no[..]")
+        .with_stdout_data(str![[r#"
+1
+
+"#]])
+        .run();
+    fork_cargo(&p, "test")
+        .with_stdout_contains("test test ... ok")
+        .with_stdout_contains("test src/lib.rs - foo (line [..]) ... ok")
+        .run();
+    fork_cargo(&p, "doc").run();
+}
+
+/// Who sets `RUSTC_BOOTSTRAP` has dependencies that need their features.
+#[cargo_test]
+fn dependencies_keep_the_features_of_rustc_bootstrap() {
+    if cargo_test_support::is_nightly() {
+        return;
+    }
+    Package::new("bar", "1.0.0")
+        .file("src/lib.rs", "#![feature(rustc_attrs)] pub fn bar() {}")
+        .publish();
+    let p = project()
+        .file("Cargo.toml", &manifest_depending_on_bar())
+        .file("src/main.rs", "fn main() { bar::bar(); }")
+        .build();
+    fork_cargo(&p, "build").env("RUSTC_BOOTSTRAP", "1").run();
+    fork_cargo(&p, "build")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] could not compile `bar`[..]")
+        .run();
+}
+
 #[cargo_test]
 fn crates_reading_their_path_are_not_shared() {
     let (p, wt) = repo_with_worktree(

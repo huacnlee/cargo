@@ -351,9 +351,13 @@ impl TargetInfo {
 
             let should_embed_metadata = match gctx.cli_unstable().embed_metadata {
                 Some(v) => v,
-                // Enable -Zembed-metadata=no by default on a nightly rustc: an
-                // rlib then no longer carries a second copy of its `.rmeta`.
-                None => !features::uses_nightly_defaults(&rustc.version),
+                // Enable -Zembed-metadata=no by default: an rlib then no
+                // longer carries a second copy of its `.rmeta`.
+                None => {
+                    !features::uses_nightly_defaults(&rustc.version)
+                        && (features::is_fork_defaults_opt_out()
+                            || !features::takes_unstable_flags(gctx, &rustc.version))
+                }
             };
 
             let rustdocflags = extra_args(

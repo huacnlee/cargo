@@ -66,6 +66,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufWriter, Write};
 use std::ops::{Deref, Range};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use anyhow::{Context as _, Error};
@@ -417,7 +418,13 @@ fn rustc(
     exec: &Arc<dyn Executor>,
 ) -> CargoResult<Work> {
     let dep_links = DepLinks::new(build_runner, unit)?;
-    let mut rustc = prepare_rustc(build_runner, unit, dep_links.as_ref())?;
+    let frontend_threads = FrontendThreads::new(build_runner.bcx);
+    let mut rustc = prepare_rustc(
+        build_runner,
+        unit,
+        dep_links.as_ref(),
+        frontend_threads.as_ref(),
+    )?;
     let dep_links = dep_links.map(|links| (links.dir, links.files));
 
     let name = unit.pkg.name();
@@ -571,6 +578,11 @@ fn rustc(
             }
             None => None,
         };
+
+        let (_active, active) = ActiveRustc::start();
+        if let Some(threads) = &frontend_threads {
+            threads.limit(&mut rustc, active);
+        }
 
         output_options.remove_old_cache();
         state.running(&rustc);
@@ -1024,6 +1036,7 @@ fn prepare_rustc(
     build_runner: &BuildRunner<'_, '_>,
     unit: &Unit,
     dep_links: Option<&DepLinks>,
+    frontend_threads: Option<&FrontendThreads>,
 ) -> CargoResult<ProcessBuilder> {
     let gctx = build_runner.bcx.gctx;
     let is_primary = build_runner.is_primary_package(unit);
@@ -1049,9 +1062,10 @@ fn prepare_rustc(
     add_cap_lints(build_runner.bcx, unit, &mut base);
     // rustc can run its frontend on several threads, which helps most with
     // large crates that otherwise keep a single core busy. Added before
-    // `RUSTFLAGS` so a `-Zthreads` there wins.
-    if let Some(threads) = frontend_threads(build_runner, unit) {
-        base.arg(format!("-Zthreads={threads}"));
+    // `RUSTFLAGS` so a `-Zthreads` there wins. `rustc` lowers the number when
+    // other units compile at the same time.
+    if let Some(threads) = &frontend_threads {
+        base.arg(threads.arg(threads.max));
     }
     if let Some(args) = build_runner.bcx.extra_args_for(unit) {
         base.args(args);
@@ -1532,32 +1546,87 @@ fn add_error_format_and_color(build_runner: &BuildRunner<'_, '_>, cmd: &mut Proc
     }
 }
 
-/// Adds essential rustc flags and environment variables to the command to execute.
 /// Threads for rustc's parallel frontend, when the rustc in use supports it.
-/// `CARGO_RUSTC_THREADS` overrides the default; `1` disables it.
-///
-/// A stable rustc takes the flag only with `RUSTC_BOOTSTRAP=1`, which
-/// `build_base_args` already sets, with no `#![feature]` allowed, for the
-/// units it remaps. Those are the crates being worked on: dependencies build
-/// once and side by side, so they gain the least.
-fn frontend_threads(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> Option<usize> {
-    if crate::workspace::features::is_fork_defaults_opt_out() {
-        return None;
-    }
-    let bcx = build_runner.bcx;
-    if !matches!(bcx.rustc().version.pre.as_str(), "nightly" | "dev")
-        && !build_runner.files().remap_cwd(unit)
-    {
-        return None;
-    }
-    #[expect(clippy::disallowed_methods, reason = "fork-only knob")]
-    let threads = match std::env::var("CARGO_RUSTC_THREADS") {
-        Ok(n) => n.parse().ok()?,
-        Err(_) => std::thread::available_parallelism().map_or(1, |n| n.get().min(8)),
-    };
-    (threads > 1).then_some(threads)
+struct FrontendThreads {
+    max: usize,
+    /// The jobs units compiling at the same time divide between them, `None`
+    /// to give `max` threads to every unit.
+    shared_jobs: Option<usize>,
 }
 
+impl FrontendThreads {
+    /// `CARGO_RUSTC_THREADS` overrides the default; `1` disables it.
+    fn new(bcx: &BuildContext<'_, '_>) -> Option<FrontendThreads> {
+        if features::is_fork_defaults_opt_out()
+            || !features::takes_unstable_flags(bcx.gctx, &bcx.rustc().version)
+        {
+            return None;
+        }
+        let jobs = bcx.jobs() as usize;
+        let threads = match bcx.gctx.get_env("CARGO_RUSTC_THREADS") {
+            Ok(n) => FrontendThreads {
+                max: n.parse().ok()?,
+                shared_jobs: None,
+            },
+            Err(_) => FrontendThreads {
+                max: jobs.min(8),
+                shared_jobs: Some(jobs),
+            },
+        };
+        (threads.max > 1).then_some(threads)
+    }
+
+    fn arg(&self, threads: usize) -> OsString {
+        format!("-Zthreads={threads}").into()
+    }
+
+    /// Threads for a unit starting while `active` units compile, itself
+    /// included. While enough units compile to keep the machine busy more
+    /// threads only cost CPU time; the crates others wait for, and the last
+    /// ones of a build, get all of them.
+    fn share(&self, active: usize) -> usize {
+        match self.shared_jobs {
+            Some(jobs) => (jobs / active.max(1)).clamp(1, self.max),
+            None => self.max,
+        }
+    }
+
+    /// Replaces the number of threads [`prepare_rustc`] put in `cmd`.
+    fn limit(&self, cmd: &mut ProcessBuilder, active: usize) {
+        let threads = self.share(active);
+        if threads == self.max {
+            return;
+        }
+        let added = self.arg(self.max);
+        let mut args = cmd.get_args().cloned().collect::<Vec<_>>();
+        // The first one: a later one is from `RUSTFLAGS`.
+        if let Some(arg) = args.iter_mut().find(|arg| **arg == added) {
+            *arg = self.arg(threads);
+            cmd.args_replace(&args);
+        }
+    }
+}
+
+/// A rustc this Cargo is running, counted until it is dropped.
+struct ActiveRustc;
+
+static ACTIVE_RUSTCS: AtomicUsize = AtomicUsize::new(0);
+
+impl ActiveRustc {
+    /// Also returns how many are running, this one included.
+    fn start() -> (ActiveRustc, usize) {
+        let others = ACTIVE_RUSTCS.fetch_add(1, Ordering::Relaxed);
+        (ActiveRustc, others + 1)
+    }
+}
+
+impl Drop for ActiveRustc {
+    fn drop(&mut self) {
+        ACTIVE_RUSTCS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Adds essential rustc flags and environment variables to the command to execute.
 fn build_base_args(
     build_runner: &BuildRunner<'_, '_>,
     cmd: &mut ProcessBuilder,
@@ -1757,14 +1826,20 @@ fn build_base_args(
             .out_dir_link(unit)
             .unwrap_or_else(|| files.output_dir(unit)),
     );
-    if files.remap_cwd(unit) {
+    let remap_cwd = files.remap_cwd(unit);
+    if remap_cwd {
         cmd.arg("-Zremap-cwd-prefix=.");
-        if !matches!(bcx.rustc().version.pre.as_str(), "nightly" | "dev") {
-            // Lets a stable rustc take the flag above. No `#![feature]` is
-            // allowed, so the crate still has to build on stable.
-            cmd.env("RUSTC_BOOTSTRAP", "1");
-            cmd.arg("-Zallow-features=");
-        }
+    }
+    let rustc_version = &bcx.rustc().version;
+    if !matches!(rustc_version.pre.as_str(), "nightly" | "dev")
+        && !unit.is_std
+        && (remap_cwd || features::takes_unstable_flags(bcx.gctx, rustc_version))
+    {
+        // Lets a stable rustc take the flags above, `-Zembed-metadata` and
+        // `-Zthreads`. No `#![feature]` is allowed, so the crate still has to
+        // build on stable.
+        cmd.env("RUSTC_BOOTSTRAP", "1");
+        cmd.arg("-Zallow-features=");
     }
 
     unit.kind.add_target_arg(cmd);

@@ -102,7 +102,7 @@ use crate::workspace::PackageId;
 use crate::workspace::Target;
 use crate::workspace::TargetKind;
 use crate::workspace::manifest::TargetSourcePath;
-use crate::workspace::profiles::{PanicStrategy, Profile, StripInner};
+use crate::workspace::profiles::{PanicStrategy, Profile, ProfileRoot, StripInner};
 use crate::workspace::{Feature, features};
 
 pub use self::build_config::UserIntent;
@@ -1588,6 +1588,14 @@ impl FrontendThreads {
                 shared_jobs: None,
                 fixed: true,
             },
+            // What a stable release build ships should not depend on a part of
+            // rustc that is still unstable. LLVM takes most of its time anyway.
+            Err(_)
+                if unit.profile.root == ProfileRoot::Release
+                    && !matches!(bcx.rustc().version.pre.as_str(), "nightly" | "dev") =>
+            {
+                return None;
+            }
             Err(_) => FrontendThreads {
                 max: jobs.min(8),
                 // A compiler cache keys on the arguments, so they have to be

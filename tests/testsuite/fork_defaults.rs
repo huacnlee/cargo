@@ -1119,8 +1119,23 @@ fn front_end_threads_follow_the_jobs() {
         .run();
 
     // Other flags of the user do not turn it off.
-    fork_cargo(&p, "rustc --release -v -j4 -- -Cdebuginfo=0")
+    fork_cargo(&p, "rustc --profile test -v -j4 -- -Cdebuginfo=0")
         .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=4[..]")
+        .run();
+
+    // What a stable release ships does not depend on an unstable part of rustc.
+    let mut release = fork_cargo(&p, "build --release -v -j4");
+    if cargo_test_support::is_nightly() {
+        release.with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=4[..]");
+    } else {
+        release
+            .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]")
+            .with_stderr_does_not_contain("[..]-Zthreads[..]");
+    }
+    release.run();
+    fork_cargo(&p, "bench --no-run -v -j4")
+        .env("CARGO_RUSTC_THREADS", "3")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=3[..]")
         .run();
 }
 

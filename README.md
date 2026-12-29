@@ -223,6 +223,7 @@ directories (2.3 GB and 0.4 GB) plus the shared dependencies (2.2 GB).
   when it starts: up to 8 when it compiles alone, as the large crates that
   everything waits for often do, and one when many compile beside it. An edit
   uses one: it starts from the incremental cache and gains nothing from more.
+  So does a release build on stable, because the flag is still unstable there.
   With a `RUSTC_WRAPPER` crates without an incremental cache always get the
   same number, so compiler caches still hit.
   The idea is from [whizzler](https://github.com/WhizzleWhizzle/whizzler). On

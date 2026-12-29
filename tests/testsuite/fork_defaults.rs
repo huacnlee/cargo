@@ -29,6 +29,52 @@ fn shared_build_dir() -> PathBuf {
     dirs.pop().unwrap()
 }
 
+#[cfg(windows)]
+#[cargo_test]
+fn fresh_cross_volume_output_is_reused_only_if_identical() {
+    use same_file::Handle;
+
+    let p = project().file("src/main.rs", "fn main() {}").build();
+    fork_cargo(&p, "build").run();
+
+    // Simulate a cross-volume copy without requiring a second drive. Keep
+    // the original hard link so corrupting the copy cannot change the cache.
+    let bin = p.bin("foo");
+    let original = p.bin("original");
+    fs::rename(&bin, &original).unwrap();
+    fs::copy(&original, &bin).unwrap();
+    let build = || {
+        fork_cargo(&p, "build")
+            .env("__CARGO_TEST_SHARED_STORAGE_DIFFERENT_FILESYSTEM", "1")
+            .run();
+    };
+    let copy = Handle::from_path(&bin).unwrap();
+    build();
+    assert_eq!(copy, Handle::from_path(&bin).unwrap());
+    drop(copy);
+
+    // A fresh unit need not be the one currently in target/. Neither size
+    // nor mtime is enough to tell whether it is safe to keep the binary.
+    let modified = bin.metadata().unwrap().modified().unwrap();
+    let mut bytes = fs::read(&bin).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&bin, bytes).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&bin)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    build();
+    assert!(fs::read(&bin).unwrap() == fs::read(&original).unwrap());
+
+    // Even an identical copy should become a hard link on the same volume.
+    fs::remove_file(&bin).unwrap();
+    fs::copy(&original, &bin).unwrap();
+    fork_cargo(&p, "build").run();
+    assert!(same_file::is_same_file(&original, &bin).unwrap());
+}
+
 #[cargo_test]
 fn target_dir_cannot_be_moved() {
     let p = project()

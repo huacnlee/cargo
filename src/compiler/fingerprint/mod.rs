@@ -1657,28 +1657,7 @@ fn calculate_normal(
     declared_features.sort(); // to avoid useless rebuild if the user orders it's features
     // differently
 
-    let src_path = {
-        // Note that .0 is hashed here, not .1 which is the cwd. That doesn't
-        // actually affect the output artifact so there's no need to hash it.
-        let src_path = path_args(build_runner.bcx.ws, unit).0;
-
-        // Some CI has random CI path for different runs.
-        // By tracking remapped paths, we avoid rebuilds when `CARGO_HOME` moves.
-        // See rust-lang/cargo#10915
-        let should_remap = match unit.profile.trim_paths {
-            TomlTrimPaths::None => false,
-            TomlTrimPaths::Object | TomlTrimPaths::All => true,
-        };
-
-        if should_remap
-            && src_path.is_absolute()
-            && let Some(remapped) = super::trim_paths::remap_path(build_runner, unit, &src_path)
-        {
-            remapped
-        } else {
-            src_path
-        }
-    };
+    let path = src_path_hash(build_runner, unit, &build_root);
 
     Ok(Fingerprint {
         rustc: util::hash_u64(&build_runner.bcx.rustc().verbose_version),
@@ -1686,7 +1665,7 @@ fn calculate_normal(
         declared_features: format!("{declared_features:?}"),
         target: util::hash_u64(&unit.target),
         profile: profile_hash,
-        path: util::hash_u64(src_path),
+        path,
         deps,
         local: Mutex::new(local),
         rustflags: extra_flags,
@@ -1762,32 +1741,71 @@ fn config_hash(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<u
     Ok(Hasher::finish(&config))
 }
 
+/// The hash of the source path in the fingerprint of `unit`
+/// ([`Fingerprint::path`]).
+fn src_path_hash(build_runner: &BuildRunner<'_, '_>, unit: &Unit, build_root: &Path) -> u64 {
+    // Note that .0 is hashed here, not .1 which is the cwd. That doesn't
+    // actually affect the output artifact so there's no need to hash it.
+    let src_path = path_args(build_runner.bcx.ws, unit).0;
+
+    // Some CI has random CI path for different runs.
+    // By tracking remapped paths, we avoid rebuilds when `CARGO_HOME` moves.
+    // See rust-lang/cargo#10915
+    let should_remap = match unit.profile.trim_paths {
+        TomlTrimPaths::None => false,
+        TomlTrimPaths::Object | TomlTrimPaths::All => true,
+    };
+
+    let src_path = if should_remap
+        && src_path.is_absolute()
+        && let Some(remapped) =
+            super::trim_paths::remap_path(build_runner, unit, &src_path, build_root)
+    {
+        remapped
+    } else {
+        src_path
+    };
+
+    util::hash_u64(src_path)
+}
+
 /// Hashes what goes into the fingerprint of `unit` from the configuration of
 /// this build but not into its `unit_id`: profile extras, the linker and
-/// other [`config_hash`] settings, and `RUSTFLAGS` with path remappings.
+/// other [`config_hash`] settings, the unit's source path (which for registry
+/// and git dependencies embeds `CARGO_HOME` unless `trim-paths` remaps it),
+/// and `RUSTFLAGS` with path remappings.
 ///
 /// Mixed into the `unit_id` of units in the build-dir shared between
 /// workspaces, and of those worktrees share (see `compute_metadata`).
-/// Otherwise two workspaces or worktrees configured differently would build
-/// the same unit directory to different fingerprints: each rebuilds what the
-/// other built, and with fine-grained locking each waits for the other to
-/// exit before it may rebuild a unit the other holds, so both wait forever
-/// (see
+/// Otherwise two workspaces or worktrees configured differently — or reaching
+/// the same `shared-deps` through different `CARGO_HOME` spellings, such as a
+/// symlink or Windows directory junction — would build the same unit directory
+/// to different fingerprints: each rebuilds what the other built (overwriting
+/// artifacts in place and changing crate SVHs), and with fine-grained locking
+/// each waits for the other to exit before it may rebuild a unit the other
+/// holds, so both wait forever (see
 /// [`LockManager::lock_or_reuse`](crate::compiler::locking::LockManager::lock_or_reuse)).
-pub fn unit_settings_hash(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<u64> {
+pub fn unit_settings_hash(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+    build_root: &Path,
+) -> CargoResult<u64> {
     let flags = if unit.mode.is_doc() || unit.mode.is_doc_scrape() {
         &unit.rustdocflags
     } else {
         &unit.rustflags
     };
     let settings = if unit.mode.is_run_custom_build() {
-        // Its fingerprint has only `RUSTFLAGS` of these, see
-        // `calculate_run_custom_build`.
-        (0, 0)
+        // Its fingerprint has only `RUSTFLAGS` of profile/config, see
+        // `calculate_run_custom_build`, but keep `src_path_hash` here so
+        // `build_dir_gc::record_variants` also keeps `shared-deps` script runs
+        // distinct across `CARGO_HOME` path aliases.
+        (0, 0, src_path_hash(build_runner, unit, build_root))
     } else {
         (
             profile_hash(build_runner, unit),
             config_hash(build_runner, unit)?,
+            src_path_hash(build_runner, unit, build_root),
         )
     };
     Ok(util::hash_u64((settings, flags)))

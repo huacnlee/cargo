@@ -1867,7 +1867,7 @@ fn parallel_builds_with_other_variables_do_not_share_units() {
 /// other. Each finds fresh, and so holds until it exits, the crate that the
 /// other has to build: if both fingerprints shared a unit directory, each
 /// would wait for the other to exit.
-fn parallel_builds_with_different_settings(set: fn(&mut Execs, u32)) {
+fn parallel_builds_with_different_settings(set: impl Fn(&mut Execs, u32)) {
     for name in ["a", "b"] {
         Package::new(name, "1.0.0")
             .file("src/lib.rs", "")
@@ -2338,4 +2338,732 @@ fn overridden_build_scripts_stay_fresh() {
             .with_stderr_does_not_contain("[DIRTY] [..]")
             .run();
     }
+}
+
+/// A symlink (Unix) or directory junction (Windows) pointing to the test's
+/// `CARGO_HOME`, so two Cargo processes can reach the same physical
+/// `shared-deps` directory through different `CARGO_HOME` spellings.
+#[cfg(any(unix, windows))]
+struct CargoHomeAlias(PathBuf);
+
+#[cfg(any(unix, windows))]
+impl CargoHomeAlias {
+    fn new(name: &str) -> Self {
+        let target = paths::cargo_home();
+        fs::create_dir_all(&target).unwrap();
+        let alias = paths::root().join(name);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &alias).unwrap();
+        #[cfg(windows)]
+        {
+            // `cmd /C mklink` parses `/` as a switch; normalize separators.
+            let link_arg = alias.to_string_lossy().replace('/', "\\");
+            let target_arg = target.to_string_lossy().replace('/', "\\");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J", &link_arg, &target_arg])
+                .output()
+                .unwrap();
+            assert!(
+                status.status.success(),
+                "mklink /J failed: {}",
+                String::from_utf8_lossy(&status.stderr)
+            );
+        }
+        Self(alias)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+#[cfg(any(unix, windows))]
+impl Drop for CargoHomeAlias {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        let _ = fs::remove_file(&self.0);
+        #[cfg(windows)]
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+/// Two builds reaching the same physical `shared-deps` through different
+/// `CARGO_HOME` spellings (such as a symlink or Windows directory junction)
+/// hash different source paths into `Fingerprint::path`. Giving each spelling
+/// its own unit directory prevents them from overwriting each other in place.
+#[cargo_test]
+#[cfg(any(unix, windows))]
+fn shared_deps_via_cargo_home_alias_get_their_own_units() {
+    Package::new("bar", "1.0.0")
+        .file("src/lib.rs", "pub fn bar() -> i32 { 1 }")
+        .publish();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "foo"
+            version = "0.1.0"
+            edition = "2021"
+
+            [dependencies]
+            bar = "1.0"
+            "#,
+        )
+        .file("src/lib.rs", "pub fn foo() -> i32 { bar::bar() }")
+        .build();
+    let alias = CargoHomeAlias::new("cargo-home-alias");
+
+    fork_cargo(&p, "build").run();
+    fork_cargo(&p, "build")
+        .env("CARGO_HOME", alias.path())
+        .with_stderr_data(str![[r#"
+[COMPILING] bar v1.0.0
+[COMPILING] foo v0.1.0 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+        .run();
+
+    // Neither build overwrote the other's `bar` unit in `shared-deps`, and
+    // `collect_superseded` kept both spellings' `foo` units in separate slots.
+    for home in [paths::cargo_home(), alias.path().to_path_buf()] {
+        fork_cargo(&p, "build")
+            .env("CARGO_HOME", &home)
+            .with_stderr_data(str![[r#"
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+            .run();
+    }
+
+    let units = paths::cargo_home().join("targets/shared-deps/debug/build/bar");
+    assert_eq!(
+        fs::read_dir(&units)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().path().is_dir())
+            .count(),
+        2
+    );
+}
+
+/// Concurrent builds reaching the same physical `shared-deps` via a
+/// `CARGO_HOME` symlink or Windows directory junction must not deadlock
+/// waiting for each other's unit locks.
+#[cargo_test]
+#[cfg(any(unix, windows))]
+fn parallel_builds_via_cargo_home_alias_do_not_deadlock() {
+    let alias = CargoHomeAlias::new("cargo-home-alias");
+    let alias_path = alias.path().to_path_buf();
+    parallel_builds_with_different_settings(move |execs, setting| {
+        if setting == 2 {
+            execs.env("CARGO_HOME", &alias_path);
+        }
+    });
+}
+
+/// A concurrent build using a `CARGO_HOME` alias while another Cargo is
+/// between compilation and `rustdoc --test` must not overwrite a shared
+/// dependency in place and break doctests with E0460/E0463.
+#[cargo_test]
+#[cfg(any(unix, windows))]
+fn doctest_does_not_fail_when_another_cargo_uses_cargo_home_alias() {
+    use std::time::{Duration, Instant};
+
+    Package::new("dep-a", "1.0.0")
+        .file("src/lib.rs", "pub fn val() -> i32 { 41 }")
+        .publish();
+
+    let ready = paths::root().join("unit-test-ready");
+    let done = paths::root().join("other-build-done");
+
+    let ws1 = project()
+        .at("ws1")
+        .file(
+            "Cargo.toml",
+            r#"
+            [workspace]
+            resolver = "2"
+            members = ["lib1", "app1"]
+            "#,
+        )
+        .file(
+            "lib1/Cargo.toml",
+            r#"
+            [package]
+            name = "lib1"
+            version = "0.1.0"
+            edition = "2021"
+
+            [dependencies]
+            dep-a = "1.0"
+            "#,
+        )
+        .file("lib1/src/lib.rs", "pub fn from_lib1() -> i32 { dep_a::val() + 1 }")
+        .file(
+            "app1/Cargo.toml",
+            r#"
+            [package]
+            name = "app1"
+            version = "0.1.0"
+            edition = "2021"
+
+            [dependencies]
+            lib1 = { path = "../lib1" }
+            dep-a = "1.0"
+            "#,
+        )
+        .file(
+            "app1/src/sub.rs",
+            "use lib1::from_lib1; pub fn go() -> i32 { from_lib1() }",
+        )
+        .file(
+            "app1/src/lib.rs",
+            &format!(
+                r#"
+                mod sub;
+                pub fn run() -> i32 {{ sub::go() }}
+
+                #[cfg(test)]
+                mod tests {{
+                    #[test]
+                    fn wait_for_other_cargo() {{
+                        let ready = std::path::Path::new({ready:?});
+                        let done = std::path::Path::new({done:?});
+                        std::fs::write(ready, "ready").unwrap();
+                        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+                        while !done.exists() {{
+                            assert!(std::time::Instant::now() < deadline, "timed out waiting for other build");
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }}
+                        assert_eq!(super::run(), 42);
+                    }}
+                }}
+                "#
+            ),
+        )
+        .build();
+
+    let ws2 = project()
+        .at("ws2")
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "ws2"
+            version = "0.1.0"
+            edition = "2021"
+
+            [dependencies]
+            dep-a = "1.0"
+            "#,
+        )
+        .file("src/lib.rs", "pub fn val() -> i32 { dep_a::val() }")
+        .build();
+
+    let alias = CargoHomeAlias::new("cargo-home-alias");
+
+    // Pre-build ws1 so `cargo test` enters the unit test quickly.
+    fork_cargo(&ws1, "test --no-run").run();
+
+    let log = ws1.root().join("test.log");
+    let mut cmd = fork_cargo(&ws1, "test -p app1").build_command();
+    cmd.stdout(fs::File::create(ws1.root().join("test.out")).unwrap())
+        .stderr(fs::File::create(&log).unwrap());
+    let mut child = cmd.spawn().unwrap();
+
+    // Wait until `ws1` has finished `compile()`, dropped its unit locks, and
+    // started its unit test before `Doc-tests app1`.
+    let deadline = Instant::now() + Duration::from_secs(180);
+    while !ready.exists() {
+        if let Some(status) = child.try_wait().unwrap() {
+            let err = fs::read_to_string(&log).unwrap_or_default();
+            panic!("ws1 exited before unit test started ({status}):\n{err}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for ws1 unit test"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Build both `ws2` (other workspace) and `ws1` (same checkout, exercising
+    // `collect_superseded`) via the aliased `CARGO_HOME` with bounded timeouts.
+    // Without `src_path_hash` in `unit_settings_hash` and `CARGO_HOME` spelling
+    // in `collect_superseded`'s slot, these either overwrite `dep-a` in place
+    // with a new SVH or delete `ws1`'s `lib1` unit out from under `Doc-tests app1`.
+    let run_with_timeout = |proj: &Project, name: &str| {
+        let other_log = proj.root().join(format!("{name}.log"));
+        let mut cmd = fork_cargo(proj, "build")
+            .env("CARGO_HOME", alias.path())
+            .build_command();
+        cmd.stdout(std::process::Stdio::null())
+            .stderr(fs::File::create(&other_log).unwrap());
+        let mut other = [cmd.spawn().unwrap()];
+        wait_for_builds(&mut other, || {
+            print_log_tails(&[(name, other_log.clone())]);
+        });
+    };
+    let other_result = std::panic::catch_unwind(|| {
+        run_with_timeout(&ws2, "ws2-alias");
+        run_with_timeout(&ws1, "ws1-same-checkout-alias");
+    });
+    fs::write(&done, "done").unwrap();
+    let status = child.wait().unwrap();
+    other_result.unwrap();
+
+    let stderr = fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        status.success(),
+        "ws1 `cargo test -p app1` failed ({status}):\n{stderr}"
+    );
+    assert!(
+        stderr.contains("Doc-tests app1"),
+        "expected Doc-tests app1 to run:\n{stderr}"
+    );
+}
+
+/// With `trim-paths = "object"`, `src_path` is remapped before hashing into
+/// both `Fingerprint::path` and `unit_settings_hash`, so builds via a
+/// `CARGO_HOME` alias do not panic during metadata computation and share a
+/// single `shared-deps` unit directory.
+#[cargo_test]
+#[cfg(any(unix, windows))]
+fn shared_deps_with_trim_paths_share_units_across_cargo_home_alias() {
+    Package::new("bar", "1.0.0")
+        .file("src/lib.rs", "pub fn bar() -> i32 { 1 }")
+        .publish();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "foo"
+            version = "0.1.0"
+            edition = "2021"
+
+            [dependencies]
+            bar = "1.0"
+
+            [profile.dev]
+            trim-paths = "object"
+            "#,
+        )
+        .file("src/lib.rs", "pub fn foo() -> i32 { bar::bar() }")
+        .build();
+    let alias = CargoHomeAlias::new("cargo-home-alias");
+
+    fork_cargo(&p, "build").run();
+    fork_cargo(&p, "build")
+        .env("CARGO_HOME", alias.path())
+        .with_stderr_data(str![[r#"
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+        .run();
+
+    let units = paths::cargo_home().join("targets/shared-deps/debug/build/bar");
+    assert_eq!(
+        fs::read_dir(&units)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().path().is_dir())
+            .count(),
+        1
+    );
+}
+
+/// When the workspace enables `trim-paths = "object"` but overrides
+/// dependencies to `trim-paths = "none"`, the shared dependency still splits
+/// `unit_id` by `CARGO_HOME` spelling, so `collect_superseded` must also keep
+/// the workspace crate's slots separate across aliases.
+#[cargo_test]
+#[cfg(any(unix, windows))]
+fn mixed_trim_paths_override_keeps_workspace_slots_separate_across_cargo_home_alias() {
+    Package::new("bar", "1.0.0")
+        .file("src/lib.rs", "pub fn bar() -> i32 { 1 }")
+        .publish();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "foo"
+            version = "0.1.0"
+            edition = "2021"
+
+            [dependencies]
+            bar = "1.0"
+
+            [profile.dev]
+            trim-paths = "object"
+
+            [profile.dev.package."*"]
+            trim-paths = "none"
+            "#,
+        )
+        .file("src/lib.rs", "pub fn foo() -> i32 { bar::bar() }")
+        .build();
+    let alias = CargoHomeAlias::new("cargo-home-alias");
+
+    fork_cargo(&p, "build").run();
+    fork_cargo(&p, "build")
+        .env("CARGO_HOME", alias.path())
+        .with_stderr_data(str![[r#"
+[COMPILING] bar v1.0.0
+[COMPILING] foo v0.1.0 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+        .run();
+
+    for home in [paths::cargo_home(), alias.path().to_path_buf()] {
+        fork_cargo(&p, "build")
+            .env("CARGO_HOME", &home)
+            .with_stderr_data(str![[r#"
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+            .run();
+    }
+}
+
+/// Shared build script runs accessed through different `CARGO_HOME` spellings
+/// keep separate unit directories and distinct `.cargo-variant` tags so GC
+/// does not treat one spelling's run as superseding the other.
+#[cargo_test]
+#[cfg(any(unix, windows))]
+fn shared_build_script_runs_via_cargo_home_alias_have_distinct_variants() {
+    Package::new("bar", "1.0.0")
+        .file(
+            "build.rs",
+            r#"
+            fn main() {
+                println!("cargo::rerun-if-changed=build.rs");
+                println!("cargo::rustc-env=BAR_MANIFEST_DIR={}", env!("CARGO_MANIFEST_DIR"));
+            }
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"pub fn manifest_dir() -> &'static str { env!("BAR_MANIFEST_DIR") }"#,
+        )
+        .publish();
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [package]
+            name = "foo"
+            version = "0.1.0"
+            edition = "2021"
+
+            [dependencies]
+            bar = "1.0"
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            "pub fn dir() -> &'static str { bar::manifest_dir() }",
+        )
+        .build();
+    let alias = CargoHomeAlias::new("cargo-home-alias");
+
+    fork_cargo(&p, "build").run();
+    fork_cargo(&p, "build")
+        .env("CARGO_HOME", alias.path())
+        .with_stderr_data(str![[r#"
+[COMPILING] bar v1.0.0
+[COMPILING] foo v0.1.0 ([ROOT]/foo)
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+        .run();
+
+    for home in [paths::cargo_home(), alias.path().to_path_buf()] {
+        fork_cargo(&p, "build")
+            .env("CARGO_HOME", &home)
+            .with_stderr_data(str![[r#"
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+            .run();
+    }
+
+    let units = paths::cargo_home().join("targets/shared-deps/debug/build/bar");
+    let run_variants: Vec<String> = fs::read_dir(&units)
+        .unwrap()
+        .filter_map(|e| {
+            let path = e.unwrap().path();
+            path.join("run")
+                .is_dir()
+                .then(|| fs::read_to_string(path.join(".cargo-variant")).unwrap())
+        })
+        .collect();
+    assert_eq!(run_variants.len(), 2, "{run_variants:?}");
+    assert_ne!(
+        run_variants[0], run_variants[1],
+        "expected distinct .cargo-variant values for each CARGO_HOME spelling"
+    );
+}
+
+/// Multi-step deterministic regression distilled from concurrent state-machine
+/// stress testing: warm two `CARGO_HOME` spellings with a shared `build.rs`
+/// dependency and real doctests, edit workspace source mid-flight, rebuild and
+/// doctest across both spellings (including concurrent build + doctest), and
+/// assert zero shared-dep thrashing and unique `.cargo-variant`/`.cargo-slot`
+/// markers on disk.
+#[cargo_test]
+#[cfg(any(unix, windows))]
+fn edit_and_doctest_via_cargo_home_alias_preserve_shared_units_and_slots() {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    Package::new("dep-a", "1.0.0")
+        .file("src/lib.rs", "pub fn a() -> i32 { 10 }")
+        .publish();
+    Package::new("dep-build", "1.0.0")
+        .file(
+            "build.rs",
+            r#"
+            use std::{env, fs, path::PathBuf};
+            fn main() {
+                println!("cargo::rerun-if-changed=build.rs");
+                println!("cargo::rustc-env=DEP_BUILD_VAL=7");
+                let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+                fs::write(out.join("gen.rs"), "pub const GENERATED: i32 = 3;\n").unwrap();
+            }
+            "#,
+        )
+        .file(
+            "src/lib.rs",
+            r#"
+            include!(concat!(env!("OUT_DIR"), "/gen.rs"));
+            pub fn val() -> i32 {
+                GENERATED + env!("DEP_BUILD_VAL").parse::<i32>().unwrap()
+            }
+            "#,
+        )
+        .publish();
+
+    let lib1_src = |rev: i32| {
+        format!(
+            r#"/// ```
+/// assert_eq!(lib1::from_lib1(), {expected});
+/// ```
+pub fn from_lib1() -> i32 {{
+    dep_a::a() + dep_build::val() + {rev}
+}}
+"#,
+            expected = 20 + rev,
+        )
+    };
+
+    let p = project()
+        .file(
+            "Cargo.toml",
+            r#"
+            [workspace]
+            resolver = "2"
+            members = ["lib1", "app1"]
+            "#,
+        )
+        .file(
+            "lib1/Cargo.toml",
+            r#"
+            [package]
+            name = "lib1"
+            version = "0.1.0"
+            edition = "2021"
+
+            [dependencies]
+            dep-a = "1.0"
+            dep-build = "1.0"
+            "#,
+        )
+        .file("lib1/src/lib.rs", &lib1_src(0))
+        .file(
+            "app1/Cargo.toml",
+            r#"
+            [package]
+            name = "app1"
+            version = "0.1.0"
+            edition = "2021"
+
+            [dependencies]
+            lib1 = { path = "../lib1" }
+            dep-a = "1.0"
+            "#,
+        )
+        .file(
+            "app1/src/lib.rs",
+            "pub fn run() -> i32 { lib1::from_lib1() }",
+        )
+        .build();
+
+    let alias = CargoHomeAlias::new("cargo-home-alias");
+    let homes = [paths::cargo_home(), alias.path().to_path_buf()];
+
+    // Step 1: Warm both CARGO_HOME spellings (build + real doctest).
+    for home in &homes {
+        fork_cargo(&p, "build").env("CARGO_HOME", home).run();
+        fork_cargo(&p, "test --workspace --doc")
+            .env("CARGO_HOME", home)
+            .run();
+    }
+
+    // Step 2: Run concurrent build (alias) + doctest (real) while already warm;
+    // neither may fail, deadlock, or recompile any shared dependency.
+    let spawn_logged = |name: &str, args: &str, home: &Path| {
+        let log = paths::root().join(format!("{name}.stderr"));
+        let mut cmd = fork_cargo(&p, args).env("CARGO_HOME", home).build_command();
+        cmd.stdout(std::process::Stdio::null())
+            .stderr(fs::File::create(&log).unwrap());
+        (cmd.spawn().unwrap(), log)
+    };
+    let (c_build, log_build) = spawn_logged("step2-build-alias", "build", alias.path());
+    let (c_doc, log_doc) = spawn_logged(
+        "step2-doc-real",
+        "test --workspace --doc",
+        &paths::cargo_home(),
+    );
+    let mut children = [c_build, c_doc];
+    wait_for_builds(&mut children, || {
+        print_log_tails(&[
+            ("step2-build-alias", log_build.clone()),
+            ("step2-doc-real", log_doc.clone()),
+        ]);
+    });
+    for (name, log) in [
+        ("step2-build-alias", &log_build),
+        ("step2-doc-real", &log_doc),
+    ] {
+        let stderr = fs::read_to_string(log).unwrap();
+        assert!(
+            !stderr.contains("Compiling dep-a")
+                && !stderr.contains("Compiling dep-build")
+                && !stderr.contains("Compiling lib1"),
+            "{name} unexpectedly recompiled warm crates:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("E0460") && !stderr.contains("E0463"),
+            "{name} hit E0460/E0463:\n{stderr}"
+        );
+    }
+
+    // Step 3: Edit workspace source mid-flight; rebuilding on each spelling must
+    // recompile only workspace crates (zero shared-dep or build.rs thrashing)
+    // and `collect_superseded` must keep the other spelling's slot intact.
+    p.change_file("lib1/src/lib.rs", &lib1_src(1));
+
+    for home in &homes {
+        fork_cargo(&p, "build")
+            .env("CARGO_HOME", home)
+            .with_stderr_data(str![[r#"
+[COMPILING] lib1 v0.1.0 ([ROOT]/foo/lib1)
+[COMPILING] app1 v0.1.0 ([ROOT]/foo/app1)
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+            .run();
+    }
+    for home in &homes {
+        fork_cargo(&p, "build")
+            .env("CARGO_HOME", home)
+            .with_stderr_data(str![[r#"
+[FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
+
+"#]])
+            .run();
+    }
+
+    // Step 4: Concurrent doctests on both spellings execute the updated doctest
+    // without touching shared-deps or hitting E0460/E0463.
+    let (d1, log_d1) = spawn_logged(
+        "step4-doc-real",
+        "test --workspace --doc",
+        &paths::cargo_home(),
+    );
+    let (d2, log_d2) = spawn_logged("step4-doc-alias", "test --workspace --doc", alias.path());
+    let mut doc_children = [d1, d2];
+    wait_for_builds(&mut doc_children, || {
+        print_log_tails(&[
+            ("step4-doc-real", log_d1.clone()),
+            ("step4-doc-alias", log_d2.clone()),
+        ]);
+    });
+    for (name, log) in [("step4-doc-real", &log_d1), ("step4-doc-alias", &log_d2)] {
+        let stderr = fs::read_to_string(log).unwrap();
+        assert!(
+            !stderr.contains("Compiling dep-a") && !stderr.contains("Compiling dep-build"),
+            "{name} unexpectedly recompiled shared deps:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("Doc-tests lib1"),
+            "{name} did not run lib1 doctest:\n{stderr}"
+        );
+    }
+
+    // Step 5: Verify on-disk unit counts and marker uniqueness.
+    let read_markers = |pkg_dir: &Path, marker: &str| -> (usize, Vec<String>) {
+        let mut dirs = 0;
+        let mut markers = Vec::new();
+        if pkg_dir.is_dir() {
+            for entry in fs::read_dir(pkg_dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs += 1;
+                    let m = path.join(marker);
+                    if m.is_file() {
+                        markers.push(fs::read_to_string(m).unwrap().trim().to_string());
+                    }
+                }
+            }
+        }
+        (dirs, markers)
+    };
+
+    let shared_build = paths::cargo_home().join("targets/shared-deps/debug/build");
+    let (dep_a_dirs, dep_a_variants) = read_markers(&shared_build.join("dep-a"), ".cargo-variant");
+    assert_eq!(dep_a_dirs, 2);
+    assert_eq!(
+        dep_a_variants.iter().collect::<BTreeSet<_>>().len(),
+        dep_a_variants.len(),
+        "dep-a .cargo-variant collision: {dep_a_variants:?}"
+    );
+
+    let (dep_build_dirs, dep_build_variants) =
+        read_markers(&shared_build.join("dep-build"), ".cargo-variant");
+    assert_eq!(dep_build_dirs, 6, "expected 2x(build.rs + run + lib) dirs");
+    assert_eq!(dep_build_variants.len(), 6, "{dep_build_variants:?}");
+    assert_eq!(
+        dep_build_variants.iter().collect::<BTreeSet<_>>().len(),
+        dep_build_variants.len(),
+        "dep-build .cargo-variant collision: {dep_build_variants:?}"
+    );
+
+    let targets_dir = paths::cargo_home().join("targets");
+    let mut lib1_dirs = 0;
+    let mut lib1_slots = Vec::new();
+    for entry in fs::read_dir(&targets_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.is_dir() || path.file_name().and_then(|n| n.to_str()) == Some("shared-deps") {
+            continue;
+        }
+        let (d, mut s) = read_markers(&path.join("debug/build/lib1"), ".cargo-slot");
+        lib1_dirs += d;
+        lib1_slots.append(&mut s);
+    }
+    assert!(
+        lib1_dirs <= 4,
+        "lib1 dirs exceeded Build+Doctest x2 bound: {lib1_dirs}"
+    );
+    assert!(
+        lib1_slots.len() >= 2,
+        "expected at least 2 lib1 .cargo-slot files, got {lib1_slots:?}"
+    );
+    assert_eq!(
+        lib1_slots.iter().collect::<BTreeSet<_>>().len(),
+        lib1_slots.len(),
+        "lib1 .cargo-slot collision: {lib1_slots:?}"
+    );
 }

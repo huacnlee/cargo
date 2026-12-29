@@ -562,17 +562,16 @@ fn rustc(
             add_custom_flags(&mut rustc, &script_outputs, script_metadatas)?;
         }
 
-        // The link stays once a compile succeeded, so it also tells whether
-        // there is an incremental cache to start from.
-        let compiled_before = match (&out_dir_link, &incremental_dir) {
-            (Some(link), Some(_)) => link.symlink_metadata().is_ok(),
-            (None, Some(dir)) => dir.exists(),
-            (_, None) => false,
-        };
+        // Whether there is an incremental cache to start from.
+        let mut compiled_before =
+            out_dir_link.is_none() && incremental_dir.as_ref().is_some_and(|dir| dir.exists());
         // Held until rustc is done with the link.
         let _out_dir_lock = match &out_dir_link {
             Some(link) => {
                 let lock = shared_units::lock_out_dir(link)?;
+                // The link stays once a compile succeeded. Read under the
+                // lock: another Cargo may be in the middle of the first one.
+                compiled_before = incremental_dir.is_some() && link.symlink_metadata().is_ok();
                 shared_units::point_out_dir(link, &root)?;
                 if let Some((dir, files)) = &dep_links {
                     shared_units::link_deps(dir, files)?;
@@ -665,7 +664,7 @@ fn rustc(
             if let Some(link) = &out_dir_link
                 && !compiled_before
             {
-                // rustc keeps no incremental cache of a failed compile.
+                // Most failed compiles leave no incremental cache.
                 let _ = shared_units::remove_out_dir_link(link);
             }
 
@@ -1574,7 +1573,11 @@ impl FrontendThreads {
             .map(|flag| flag.as_str())
             .chain(unit.rustflags.iter().map(|flag| flag.as_str()))
             .chain(unit.profile.rustflags.iter().map(|flag| flag.as_str()))
-            .any(|flag| flag.contains("threads=") || flag.contains("jobs-frontend"));
+            .any(|flag| {
+                flag.starts_with("threads=")
+                    || flag.starts_with("-Zthreads=")
+                    || flag.contains("jobs-frontend")
+            });
         if set_by_user
             || features::is_fork_defaults_opt_out()
             || !takes_unstable_flags(build_runner, unit)
@@ -1629,11 +1632,15 @@ impl FrontendThreads {
 /// See [`features::takes_unstable_flags`].
 fn takes_unstable_flags(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
     let bcx = build_runner.bcx;
-    // The rustc of `cargo fix` is Cargo, which would take `RUSTC_BOOTSTRAP`
-    // as leave to migrate to an unstable edition.
-    let fixing =
-        bcx.build_config.primary_unit_rustc.is_some() && build_runner.is_primary_package(unit);
-    !fixing && features::takes_unstable_flags(bcx.gctx, &bcx.rustc().version)
+    !is_primary_of_fix(build_runner, unit)
+        && features::takes_unstable_flags(bcx.gctx, &bcx.rustc().version)
+}
+
+/// Whether `cargo fix` compiles this unit through itself. That Cargo would
+/// take `RUSTC_BOOTSTRAP` as leave to migrate to an unstable edition.
+fn is_primary_of_fix(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> bool {
+    build_runner.bcx.build_config.primary_unit_rustc.is_some()
+        && build_runner.is_primary_package(unit)
 }
 
 /// A rustc this Cargo is running, counted until it is dropped.
@@ -1720,7 +1727,14 @@ fn build_base_args(
         // files on disk.
         if unit.benefits_from_no_embed_metadata() {
             cmd.arg("--emit=dep-info,metadata,link");
-            cmd.args(&["-Z", "embed-metadata=no"]);
+            // Without the flag the metadata is in both files, which does no harm.
+            let fixed_on_stable = is_primary_of_fix(build_runner, unit)
+                && !matches!(bcx.rustc().version.pre.as_str(), "nightly" | "dev")
+                && bcx.gctx.cli_unstable().embed_metadata.is_none()
+                && !build_runner.files().remap_cwd(unit);
+            if !fixed_on_stable {
+                cmd.args(&["-Z", "embed-metadata=no"]);
+            }
         } else {
             cmd.arg("--emit=dep-info,link");
         }

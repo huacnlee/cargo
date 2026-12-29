@@ -1207,6 +1207,28 @@ fn rlibs_do_not_carry_metadata() {
     fork_cargo(&p, "doc").run();
 }
 
+/// `cargo fix` compiles workspace members without `RUSTC_BOOTSTRAP`, so a
+/// stable rustc must not get a `-Z` flag for them either.
+#[cargo_test]
+fn fix_builds_members_other_members_run() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            &format!(
+                "{}\n[build-dependencies]\nbar = {{ path = \"bar\" }}\n[workspace]\nmembers = [\"bar\"]\n",
+                basic_manifest("foo", "0.1.0")
+            ),
+        )
+        .file("build.rs", "fn main() { bar::bar(); }")
+        .file("src/main.rs", "fn main() {}")
+        .file("bar/Cargo.toml", &basic_manifest("bar", "0.1.0"))
+        .file("bar/src/lib.rs", "pub fn bar() {}")
+        .build();
+    fork_cargo(&p, "fix --workspace --allow-no-vcs")
+        .env("CARGO_SHARE_WORKSPACE_UNITS", "0")
+        .run();
+}
+
 /// Who sets `RUSTC_BOOTSTRAP` has dependencies that need their features.
 #[cargo_test]
 fn dependencies_keep_the_features_of_rustc_bootstrap() {

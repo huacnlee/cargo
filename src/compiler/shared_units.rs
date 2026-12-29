@@ -44,6 +44,12 @@
 //!   the crates the other built older than the script run they depend on, and
 //!   wait for the other to exit to build them again.
 //!
+//! Clippy (`cargo clippy` runs it as the workspace wrapper) reads more than
+//! rustc: its arguments and where to find its configuration from environment
+//! variables, the `Cargo.toml` of the workspace, and its configuration. All of
+//! that is known before it runs, so it goes into the hash of the units it
+//! checks, see [`clippy_env`] and [`hash_clippy_files`].
+//!
 //! Units of `rustdoc` keep the checkout in their hash: their output may
 //! depend on the checkout in ways Cargo does not see.
 //! `CARGO_SHARE_WORKSPACE_UNITS=0` turns this off.
@@ -470,8 +476,10 @@ impl SharedUnits {
         let roots = Arc::from([checkout_root(bcx.ws.root()), checkout_root(root)]);
         let variants_dir = bcx.ws.build_dir().into_path_unlocked().join(VARIANTS_DIR);
 
-        // The hash of each file of each eligible package.
-        let mut packages: HashMap<PackageId, (FileTime, Vec<(PathBuf, u64)>)> = HashMap::default();
+        // The hash of each file of each eligible package, and of those Clippy
+        // reads.
+        let mut packages: HashMap<PackageId, (FileTime, FileHashes, FileHashes)> =
+            HashMap::default();
         let mut targets = HashMap::default();
         for unit in bcx.unit_graph.keys() {
             let id = unit.pkg.package_id();
@@ -479,9 +487,12 @@ impl SharedUnits {
             if unit.is_std || !id.source_id().is_path() || targets.contains_key(&key) {
                 continue;
             }
-            let (hashed_at, files) = match packages.entry(id) {
+            let (hashed_at, files, clippy) = match packages.entry(id) {
                 Entry::Occupied(e) => e.into_mut(),
-                Entry::Vacant(e) => e.insert(hash_files(&unit.pkg, gctx)?),
+                Entry::Vacant(e) => {
+                    let (hashed_at, files) = hash_files(&unit.pkg, gctx)?;
+                    e.insert((hashed_at, files, hash_clippy_files(bcx, &unit.pkg)?))
+                }
             };
             let own = files
                 .iter()
@@ -494,11 +505,16 @@ impl SharedUnits {
                     .hash(&mut hasher);
                 hash.hash(&mut hasher);
             }
+            for (file, hash) in &*clippy {
+                // Not its directory, which names the checkout.
+                (file.file_name(), hash).hash(&mut hasher);
+            }
+            let own = own.into_iter().chain(&*clippy);
             targets.insert(
                 key,
                 UnitContent {
                     hash: Hasher::finish(&hasher),
-                    files: Arc::new(own.into_iter().map(|(f, _)| f.clone()).collect()),
+                    files: Arc::new(own.map(|(f, _)| f.clone()).collect()),
                     hashed_at: *hashed_at,
                 },
             );
@@ -765,8 +781,10 @@ fn checkout_root(ws_root: &Path) -> PathBuf {
         .to_path_buf()
 }
 
+type FileHashes = Vec<(PathBuf, u64)>;
+
 /// Hashes the files of a path package.
-fn hash_files(pkg: &Package, gctx: &GlobalContext) -> CargoResult<(FileTime, Vec<(PathBuf, u64)>)> {
+fn hash_files(pkg: &Package, gctx: &GlobalContext) -> CargoResult<(FileTime, FileHashes)> {
     let hashed_at = FileTime::now();
     let mut files = Vec::new();
     for entry in crate::sources::path::list_files(pkg, gctx)? {
@@ -774,12 +792,73 @@ fn hash_files(pkg: &Package, gctx: &GlobalContext) -> CargoResult<(FileTime, Vec
             continue;
         }
         let file = entry.into_path_buf();
-        let mut hasher = StableHasher::new();
-        paths::read_bytes(&file)?.hash(&mut hasher);
-        files.push((file, Hasher::finish(&hasher)));
+        files.push((file.clone(), hash_file(&file)?));
     }
     files.sort();
     Ok((hashed_at, files))
+}
+
+fn hash_file(file: &Path) -> CargoResult<u64> {
+    let mut hasher = StableHasher::new();
+    paths::read_bytes(file)?.hash(&mut hasher);
+    Ok(Hasher::finish(&hasher))
+}
+
+/// Whether the units of `pkg` are checked by Clippy instead of rustc.
+fn runs_clippy(bcx: &BuildContext<'_, '_>, pkg: &Package) -> bool {
+    let wrapper = bcx.rustc().workspace_wrapper.as_deref();
+    wrapper.and_then(Path::file_stem) == Some("clippy-driver".as_ref()) && bcx.ws.is_member(pkg)
+}
+
+/// The value this build gives the environment variable `key` of a compiler.
+fn compiler_env(gctx: &GlobalContext, key: &str) -> CargoResult<Option<OsString>> {
+    Ok(match gctx.env_config()?.get(key) {
+        Some(value) => Some(value.clone()),
+        None => gctx.get_env_os(key).map(|value| value.to_os_string()),
+    })
+}
+
+/// Names the directory Clippy looks for its configuration in first.
+const CLIPPY_CONF_DIR: &str = "CLIPPY_CONF_DIR";
+
+/// The values of the environment variables Clippy reads, if it checks the
+/// units of `pkg`. `cargo clippy` passes its arguments (after `--`) this way.
+pub fn clippy_env(
+    bcx: &BuildContext<'_, '_>,
+    pkg: &Package,
+) -> CargoResult<Option<[Option<OsString>; 2]>> {
+    if !runs_clippy(bcx, pkg) {
+        return Ok(None);
+    }
+    Ok(Some([
+        compiler_env(bcx.gctx, "CLIPPY_ARGS")?,
+        compiler_env(bcx.gctx, CLIPPY_CONF_DIR)?,
+    ]))
+}
+
+/// Hashes the files Clippy reads when it checks `pkg`, whether they are in the
+/// package or not: the `Cargo.toml` in the directory it runs in, and its
+/// configuration, which it looks for in `CLIPPY_CONF_DIR` or the package, and
+/// then in the directories above. None if Clippy does not check it.
+fn hash_clippy_files(bcx: &BuildContext<'_, '_>, pkg: &Package) -> CargoResult<FileHashes> {
+    if !runs_clippy(bcx, pkg) {
+        return Ok(Vec::new());
+    }
+    let ws_root = bcx.ws.root();
+    let conf_dir = match compiler_env(bcx.gctx, CLIPPY_CONF_DIR)? {
+        Some(dir) => paths::normalize_path(&ws_root.join(dir)),
+        None => pkg.root().to_path_buf(),
+    };
+    let conf = conf_dir
+        .ancestors()
+        .flat_map(|dir| [dir.join(".clippy.toml"), dir.join("clippy.toml")])
+        .find(|file| file.is_file());
+    let manifest = Some(ws_root.join("Cargo.toml")).filter(|file| file.is_file());
+    manifest
+        .into_iter()
+        .chain(conf)
+        .map(|file| Ok((file.clone(), hash_file(&file)?)))
+        .collect()
 }
 
 /// Hashes what a build script watches: `files`, relative to `pkg_root`, with

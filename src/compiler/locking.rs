@@ -201,7 +201,9 @@ impl LockManager {
     ///   checkout (`CARGO_MANIFEST_DIR`) for the first time,
     /// * two worktrees that build a workspace crate which reads a file outside
     ///   its package, or a variable they set differently, or whose files are
-    ///   edited during the build, and
+    ///   edited during the build. What Clippy reads is known before it runs
+    ///   and part of the unit's hash, so this only concerns a `clippy.toml`
+    ///   in the checkout but above the workspace, and
     /// * a Cargo and one that a build script it runs starts in the same
     ///   checkout, if both have to run a workspace build script again.
     ///

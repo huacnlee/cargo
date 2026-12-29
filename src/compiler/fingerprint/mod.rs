@@ -415,7 +415,7 @@ use super::Unit;
 use super::UnitIndex;
 use super::Work;
 use super::custom_build::{BuildDeps, BuildOutput};
-use crate::compiler::shared_units::Reuse;
+use crate::compiler::shared_units::{self, Reuse};
 use crate::compiler::unit_graph::UnitDep;
 use crate::context::FingerprintMethod;
 use crate::util;
@@ -1773,7 +1773,9 @@ fn src_path_hash(build_runner: &BuildRunner<'_, '_>, unit: &Unit, build_root: &P
 /// this build but not into its `unit_id`: profile extras, the linker and
 /// other [`config_hash`] settings, the unit's source path (which for registry
 /// and git dependencies embeds `CARGO_HOME` unless `trim-paths` remaps it),
-/// and `RUSTFLAGS` with path remappings.
+/// `RUSTFLAGS` with path remappings, and the variables Clippy reads, like its
+/// arguments (`cargo clippy -- -D warnings`), which are compared with the
+/// dep-info instead of the fingerprint.
 ///
 /// Mixed into the `unit_id` of units in the build-dir shared between
 /// workspaces, and of those worktrees share (see `compute_metadata`).
@@ -1808,7 +1810,13 @@ pub fn unit_settings_hash(
             src_path_hash(build_runner, unit, build_root),
         )
     };
-    Ok(util::hash_u64((settings, flags)))
+    let hash = util::hash_u64((settings, flags));
+    Ok(
+        match shared_units::clippy_env(build_runner.bcx, &unit.pkg)? {
+            Some(env) => util::hash_u64((hash, env)),
+            None => hash,
+        },
+    )
 }
 
 /// The environment variables (`rerun-if-env-changed`) a build script run

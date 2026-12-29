@@ -212,7 +212,7 @@ fn ensure_no_writers(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn is_same_filesystem(dir1: &Path, dir2: &Path) -> std::io::Result<bool> {
+pub(super) fn is_same_filesystem(dir1: &Path, dir2: &Path) -> std::io::Result<bool> {
     #[expect(
         clippy::disallowed_methods,
         reason = "testing only, no reason for config support"

@@ -908,7 +908,19 @@ fn link_targets(
                 continue;
             };
             destinations.push(dst.clone());
-            paths::link_or_copy(src, dst)?;
+            let reuse = cfg_select! {
+                windows => fresh && is_current_cross_volume_copy(src, dst).unwrap_or(false),
+                _ => false,
+            };
+            if reuse {
+                debug!(
+                    "reusing cross-volume copy of {} at {}",
+                    src.display(),
+                    dst.display()
+                );
+            } else {
+                paths::link_or_copy(src, dst)?;
+            }
             if let Some(ref path) = output.export_path {
                 let export_dir = export_dir.as_ref().unwrap();
                 paths::create_dir_all(export_dir)?;
@@ -952,6 +964,57 @@ fn link_targets(
         }
         Ok(())
     }))
+}
+
+/// Across volumes a previous copy can never pass the hard-link identity
+/// check. Freshness applies to the cached unit, not to the final filename:
+/// another feature set may have replaced it, even with the same size and
+/// timestamp. Compare the bytes before leaving that file in place.
+#[cfg(windows)]
+fn is_current_cross_volume_copy(src: &Path, dst: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+    };
+
+    if shared_storage::is_same_filesystem(src, dst)? {
+        return Ok(false);
+    }
+
+    // Don't follow a symlink or allow either file to change as we read it.
+    let mut options = File::options();
+    options
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    let mut source = options.open(src)?;
+    let mut copy = options.open(dst)?;
+    let a = source.metadata()?;
+    let b = copy.metadata()?;
+    if !a.is_file()
+        || !b.is_file()
+        || (a.file_attributes() | b.file_attributes()) & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || a.len() != b.len()
+        || a.modified()? != b.modified()?
+        || a.permissions() != b.permissions()
+    {
+        return Ok(false);
+    }
+
+    let mut remaining = a.len();
+    let mut left = vec![0; 256 * 1024];
+    let mut right = vec![0; left.len()];
+    while remaining > 0 {
+        let n = remaining.min(left.len() as u64) as usize;
+        source.read_exact(&mut left[..n])?;
+        copy.read_exact(&mut right[..n])?;
+        if left[..n] != right[..n] {
+            return Ok(false);
+        }
+        remaining -= n as u64;
+    }
+    Ok(true)
 }
 
 // For all plugin dependencies, add their -L paths (now calculated and present

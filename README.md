@@ -205,6 +205,10 @@ directories (2.3 GB and 0.4 GB) plus the shared dependencies (2.2 GB).
   `incremental/`, `build/` and `.fingerprint/` in `./target`, which only the
   stock Cargo writes, once nothing has written to them for an hour. Nothing a
   running build has locked is removed.
+- **Fewer copies across Windows volumes.** When the build cache and project
+  are on different volumes, a fresh build compares the cached and final
+  files byte for byte and keeps matching outputs in place. Builds on the
+  same volume still use hard links.
 - **No duplicate object files on macOS.** Debuggers and backtraces read the
   objects inside each rlib, so the loose copies rustc leaves beside it are
   removed.

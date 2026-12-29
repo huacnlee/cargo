@@ -113,8 +113,9 @@ pub(crate) fn remap_path(
     build_runner: &BuildRunner<'_, '_>,
     unit: &Unit,
     path: &Path,
+    build_root: &Path,
 ) -> Option<PathBuf> {
-    remap_pairs(build_runner, unit)
+    remap_pairs_with_build_root(build_runner, unit, build_root.to_path_buf())
         .filter_map(|(from, to)| {
             let rest = path.strip_prefix(&from).ok()?;
             Some(Path::new(&to).join(rest))
@@ -124,8 +125,18 @@ pub(crate) fn remap_path(
 
 /// Like [`trim_paths_remap`] but yields `(from, to)` pairs.
 fn remap_pairs(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> impl Iterator<Item = RemapPair> {
+    let build_root = build_runner.files().unit_build_root(unit);
+    remap_pairs_with_build_root(build_runner, unit, build_root)
+}
+
+/// Like [`remap_pairs`] when `build_runner.files` may not be initialized yet.
+fn remap_pairs_with_build_root(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &Unit,
+    build_root: PathBuf,
+) -> impl Iterator<Item = RemapPair> {
     let package = package_remap(build_runner, unit);
-    let build_dir = build_dir_remap(build_runner, unit);
+    let build_dir = (build_root, "/cargo/build-dir".to_owned());
 
     // Treat canonicalized paths as fallback mappings.
     let aliases: Vec<_> = package

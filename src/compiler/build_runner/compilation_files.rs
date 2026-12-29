@@ -1053,7 +1053,14 @@ fn compute_metadata(
         // Settings that otherwise only go into the fingerprint: workspaces,
         // or worktrees, configured differently must not build the same unit
         // directory.
-        fingerprint::unit_settings_hash(build_runner, unit)
+        let build_root = if shared_build_dir.is_some() {
+            bcx.ws
+                .shared_deps_dir()
+                .unwrap_or_else(|| bcx.ws.build_dir().into_path_unlocked())
+        } else {
+            bcx.ws.build_dir().into_path_unlocked()
+        };
+        fingerprint::unit_settings_hash(build_runner, unit, &build_root)
             .unwrap_or_default()
             .hash(&mut unit_id_hasher);
     }

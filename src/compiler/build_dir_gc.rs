@@ -94,7 +94,7 @@ use crate::util::time_span::maybe_parse_time_span;
 use crate::util::{CargoResult, HumanBytes};
 use crate::workspace::features;
 use crate::workspace::gc::parse_human_size;
-use cargo_util::collections::HashSet;
+use cargo_util::collections::{HashMap, HashSet};
 
 /// Marker touched in every build unit used by a build.
 const LAST_USE_FILE: &str = ".cargo-last-use";
@@ -408,6 +408,7 @@ fn collect_superseded(
     };
     let files = build_runner.files();
     let mut removed = Removed::default();
+    let mut untrimmed_shared_dep = HashMap::default();
     for unit in build_runner.bcx.unit_graph.keys() {
         if unit.is_std || !unit.pkg.package_id().source_id().is_path() {
             continue;
@@ -417,12 +418,23 @@ fn collect_superseded(
             continue;
         }
         // `RUSTFLAGS` change `unit_id` but not `-C metadata`: keep a unit per
-        // set of flags, as Cargo does for other packages.
+        // set of flags, as Cargo does for other packages. Also distinguish
+        // `CARGO_HOME` spellings whenever any transitive `shared-deps`
+        // dependency leaves `trim-paths` off (including per-package overrides
+        // such as `[profile.dev.package."*"] trim-paths = "none"`), because
+        // those dependencies split `unit_id` (via `dep_unit_id_hashes`) per
+        // spelling and deleting the other spelling's unit would remove
+        // artifacts a concurrent same-checkout `cargo test` still needs for
+        // `rustdoc --test`.
+        let shared_deps_spelling =
+            depends_on_untrimmed_shared_dep(build_runner, unit, &mut untrimmed_shared_dep)
+                .then(|| ws.shared_deps_dir());
         let slot = crate::util::to_hex(crate::util::hash_u64((
             files.metadata(unit).c_metadata().to_string(),
             &unit.rustflags,
             &unit.rustdocflags,
             build_runner.bcx.extra_args_for(unit),
+            shared_deps_spelling,
         )));
         if fs::read_to_string(dir.join(SLOT_FILE)).ok().as_deref() != Some(&slot) {
             paths::write(dir.join(SLOT_FILE), &slot)?;
@@ -460,6 +472,26 @@ fn collect_superseded(
     Ok(())
 }
 
+/// Whether `unit` transitively depends on a `shared-deps` unit whose
+/// `trim-paths` profile setting is `none` (so its `unit_id` depends on the
+/// `CARGO_HOME` path spelling).
+fn depends_on_untrimmed_shared_dep(
+    build_runner: &BuildRunner<'_, '_>,
+    unit: &crate::compiler::Unit,
+    cache: &mut HashMap<crate::compiler::Unit, bool>,
+) -> bool {
+    if let Some(&cached) = cache.get(unit) {
+        return cached;
+    }
+    let files = build_runner.files();
+    let result = build_runner.unit_deps(unit).iter().any(|dep| {
+        (files.is_shared_unit(&dep.unit) && dep.unit.profile.trim_paths.is_none())
+            || depends_on_untrimmed_shared_dep(build_runner, &dep.unit, cache)
+    });
+    cache.insert(unit.clone(), result);
+    result
+}
+
 /// Writes [`VARIANT_FILE`] in every unit of this build that is in the shared
 /// build-dir. `-C metadata` cannot serve: it hashes the dependencies too.
 fn record_variants(build_runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
@@ -475,7 +507,8 @@ fn record_variants(build_runner: &BuildRunner<'_, '_>) -> CargoResult<()> {
         // The settings and watched variables that give the unit a directory
         // of its own (see `compute_metadata`): units that differ in them
         // serve different workspaces and do not replace each other.
-        let settings = fingerprint::unit_settings_hash(build_runner, unit)?;
+        let settings =
+            fingerprint::unit_settings_hash(build_runner, unit, &files.unit_build_root(unit))?;
         let env = if unit.mode.is_run_custom_build() {
             fingerprint::script_env_hash(&files.fingerprint_file_path(unit, ""))
         } else {

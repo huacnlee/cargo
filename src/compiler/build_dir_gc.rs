@@ -872,28 +872,93 @@ fn file_link_count(path: &Path, meta: &fs::Metadata) -> Option<u64> {
 }
 
 #[cfg(any(unix, windows))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum DepInfoKey {
+    #[cfg(windows)]
+    CaseInsensitive(String),
+    Exact(std::ffi::OsString),
+}
+
+#[cfg(any(unix, windows))]
+fn exact_dep_info_key(stem: &std::ffi::OsStr) -> DepInfoKey {
+    #[cfg(windows)]
+    if let Some(s) = stem.to_str() {
+        return DepInfoKey::CaseInsensitive(s.to_lowercase());
+    }
+    DepInfoKey::Exact(stem.to_os_string())
+}
+
+#[cfg(any(unix, windows))]
+fn pdb_dep_info_key(stem: &std::ffi::OsStr) -> Option<String> {
+    let normalized = stem.to_str()?.replace('-', "_");
+    #[cfg(windows)]
+    {
+        Some(normalized.to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        Some(normalized)
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn has_extension(path: &Path, ext: &str) -> bool {
+    let Some(actual) = path.extension() else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        actual.to_str().is_some_and(|s| s.eq_ignore_ascii_case(ext))
+    }
+    #[cfg(not(windows))]
+    {
+        actual == std::ffi::OsStr::new(ext)
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn unique_dep_info<K: Eq + std::hash::Hash>(
+    map: &cargo_util::collections::HashMap<K, Vec<PathBuf>>,
+    key: &K,
+    path: &Path,
+) -> Option<Option<PathBuf>> {
+    let matches = map.get(key)?;
+    if matches.len() == 1 {
+        Some(Some(matches[0].clone()))
+    } else {
+        debug!(
+            "build.gc skipping orphan output {}: ambiguous dep-info match",
+            path.display()
+        );
+        Some(None)
+    }
+}
+
+#[cfg(any(unix, windows))]
 fn dep_info_for(
     path: &Path,
-    exact_dep_infos: &cargo_util::collections::HashMap<std::ffi::OsString, PathBuf>,
+    exact_dep_infos: &cargo_util::collections::HashMap<DepInfoKey, Vec<PathBuf>>,
     pdb_dep_infos: &cargo_util::collections::HashMap<String, Vec<PathBuf>>,
 ) -> Option<PathBuf> {
     let stem = path.file_stem()?;
-    if let Some(dep_info) = exact_dep_infos.get(stem) {
-        return Some(dep_info.clone());
+    if let Some(found) = unique_dep_info(exact_dep_infos, &exact_dep_info_key(stem), path) {
+        return found;
     }
-    // Preserve two-extension matching such as `libfoo.so.dwp` -> `libfoo.d`,
-    // matching `dir.join(stem).with_extension("d")`.
-    if let Some(inner_stem) = Path::new(stem).with_extension("d").file_stem()
-        && let Some(dep_info) = exact_dep_infos.get(inner_stem)
+    // DWARF packages append `.dwp` to the full artifact filename (e.g.
+    // `libfoo.so.dwp` -> `libfoo.d`), see `target_info.rs`.
+    if has_extension(path, "dwp")
+        && let Some(inner_stem) = Path::new(stem).file_stem()
+        && let Some(found) = unique_dep_info(exact_dep_infos, &exact_dep_info_key(inner_stem), path)
     {
-        return Some(dep_info.clone());
+        return found;
     }
-    if path.extension() == Some(std::ffi::OsStr::new("pdb"))
-        && let Some(stem_str) = stem.to_str()
-        && let Some(matches) = pdb_dep_infos.get(&stem_str.replace('-', "_"))
-        && matches.len() == 1
+    // MSVC/UEFI debug info replaces hyphens with underscores in `.pdb` names
+    // (e.g. `my-app.exe` + `my-app.d` + `my_app.pdb`), see `target_info.rs`.
+    if has_extension(path, "pdb")
+        && let Some(key) = pdb_dep_info_key(stem)
+        && let Some(found) = unique_dep_info(pdb_dep_infos, &key, path)
     {
-        return Some(matches[0].clone());
+        return found;
     }
     None
 }
@@ -913,8 +978,6 @@ fn collect_orphan_outputs(
 ) -> CargoResult<()> {
     #[cfg(any(unix, windows))]
     {
-        use std::ffi::{OsStr, OsString};
-
         use cargo_util::collections::HashMap;
 
         // A profile dir is where Cargo keeps its `.cargo-lock`.
@@ -937,10 +1000,10 @@ fn collect_orphan_outputs(
                 };
                 let entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
 
-                let mut exact_dep_infos: HashMap<OsString, PathBuf> = HashMap::default();
+                let mut exact_dep_infos: HashMap<DepInfoKey, Vec<PathBuf>> = HashMap::default();
                 let mut pdb_dep_infos: HashMap<String, Vec<PathBuf>> = HashMap::default();
                 for path in &entries {
-                    if path.extension() != Some(OsStr::new("d")) {
+                    if !has_extension(path, "d") {
                         continue;
                     }
                     let Ok(meta) = fs::symlink_metadata(path) else {
@@ -952,12 +1015,12 @@ fn collect_orphan_outputs(
                     let Some(stem) = path.file_stem() else {
                         continue;
                     };
-                    exact_dep_infos.insert(stem.to_os_string(), path.clone());
-                    if let Some(stem_str) = stem.to_str() {
-                        pdb_dep_infos
-                            .entry(stem_str.replace('-', "_"))
-                            .or_default()
-                            .push(path.clone());
+                    exact_dep_infos
+                        .entry(exact_dep_info_key(stem))
+                        .or_default()
+                        .push(path.clone());
+                    if let Some(key) = pdb_dep_info_key(stem) {
+                        pdb_dep_infos.entry(key).or_default().push(path.clone());
                     }
                 }
                 if exact_dep_infos.is_empty() {
@@ -967,7 +1030,7 @@ fn collect_orphan_outputs(
                 let mut touched_dep_infos: HashSet<PathBuf> = HashSet::default();
                 let mut kept_dep_infos: HashSet<PathBuf> = HashSet::default();
                 for path in &entries {
-                    if path.extension() == Some(OsStr::new("d")) {
+                    if has_extension(path, "d") {
                         continue;
                     }
                     // Only what Cargo put there: an output has its dep-info.
@@ -2500,6 +2563,105 @@ mod tests {
         drop(lock);
         let _ = fs::remove_dir_all(&tmp);
         assert_eq!(result, (true, true, false, false, 1));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn orphan_outputs_does_not_match_unrelated_double_extension() {
+        let tmp = std::env::temp_dir().join(format!(
+            "build-dir-gc-orphans-unrelated-double-ext-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let profile = tmp.join("target/debug");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join(".cargo-lock"), "").unwrap();
+
+        let dep = profile.join("foo.d");
+        let user_file = profile.join("foo.bar.exe");
+        fs::write(&dep, "").unwrap();
+        fs::write(&user_file, "user").unwrap();
+        for p in [&dep, &user_file] {
+            filetime::set_file_mtime(p, days_ago(3)).unwrap();
+        }
+
+        let mut removed = Removed::default();
+        let day = Duration::from_secs(24 * 3600);
+        collect_orphan_outputs(&tmp.join("target"), day, &mut removed).unwrap();
+        let result = (user_file.exists(), dep.exists(), removed.count);
+        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(result, (true, true, 0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn orphan_outputs_case_insensitive_on_windows() {
+        use std::ffi::OsStr;
+
+        use cargo_util::collections::HashMap;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "build-dir-gc-orphans-win-case-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let profile = tmp.join("target/debug");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join(".cargo-lock"), "").unwrap();
+
+        let foo_dep = profile.join("foo.d");
+        let foo_exe = profile.join("Foo.EXE");
+        let app_dep = profile.join("My-App.D");
+        let app_pdb = profile.join("MY_APP.PDB");
+        let dwp_dep = profile.join("libfoo.d");
+        let dwp_file = profile.join("LibFoo.SO.DWP");
+        for p in [&foo_dep, &foo_exe, &app_dep, &app_pdb, &dwp_dep, &dwp_file] {
+            fs::write(p, "data").unwrap();
+            filetime::set_file_mtime(p, days_ago(3)).unwrap();
+        }
+
+        let mut removed = Removed::default();
+        let day = Duration::from_secs(24 * 3600);
+        collect_orphan_outputs(&tmp.join("target"), day, &mut removed).unwrap();
+        let result = (
+            foo_dep.exists(),
+            foo_exe.exists(),
+            app_dep.exists(),
+            app_pdb.exists(),
+            dwp_dep.exists(),
+            dwp_file.exists(),
+            removed.count,
+        );
+        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(result, (false, false, false, false, false, false, 3));
+
+        // Ambiguous case-folded candidates (e.g. case-sensitive NTFS directory)
+        // must be skipped conservatively.
+        let mut exact_dep_infos: HashMap<DepInfoKey, Vec<PathBuf>> = HashMap::default();
+        let mut pdb_dep_infos: HashMap<String, Vec<PathBuf>> = HashMap::default();
+        for dep in [PathBuf::from("foo.d"), PathBuf::from("Foo.d")] {
+            let stem = dep.file_stem().unwrap();
+            exact_dep_infos
+                .entry(exact_dep_info_key(stem))
+                .or_default()
+                .push(dep.clone());
+            pdb_dep_infos
+                .entry(pdb_dep_info_key(stem).unwrap())
+                .or_default()
+                .push(dep);
+        }
+        assert_eq!(
+            dep_info_for(Path::new("foo.exe"), &exact_dep_infos, &pdb_dep_infos),
+            None
+        );
+        assert_eq!(
+            dep_info_for(Path::new("FOO.PDB"), &exact_dep_infos, &pdb_dep_infos),
+            None
+        );
+        assert_eq!(
+            exact_dep_info_key(OsStr::new("Foo")),
+            exact_dep_info_key(OsStr::new("foo"))
+        );
     }
 
     #[test]

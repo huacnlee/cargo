@@ -283,6 +283,19 @@ fn cleanup_stale_staged(bin: &Path) {
     }
 }
 
+/// Sweeps stale backups and orphaned `.cargo-staged-<pid>` files from `bin`
+/// and, when present, `bin/.cargo-fork`.
+fn cleanup_install_dirs(bin: &Path) {
+    let exe = format!("cargo{}", env::consts::EXE_SUFFIX);
+    cleanup_old_binary(bin, &bin.join(&exe));
+    cleanup_stale_staged(bin);
+    let keep = bin.join(".cargo-fork");
+    if keep.is_dir() {
+        cleanup_old_binary(&keep, &keep.join(&exe));
+        cleanup_stale_staged(&keep);
+    }
+}
+
 fn update(home: &Path) -> CargoResult<Outcome> {
     let current = RELEASE.context("not a release build")?;
     let Some(_lock) = acquire_update_lock(home)? else {
@@ -291,9 +304,8 @@ fn update(home: &Path) -> CargoResult<Outcome> {
     let bin = home.join("bin");
     let target = bin.join(format!("cargo{}", env::consts::EXE_SUFFIX));
     // Left by the previous update on Windows, where the running binary
-    // can only be moved aside.
-    cleanup_old_binary(&bin, &target);
-    cleanup_stale_staged(&bin);
+    // can only be moved aside, or by a killed updater in `bin` / `.cargo-fork`.
+    cleanup_install_dirs(&bin);
 
     let latest = latest_release()?;
     if !is_newer(&latest, current) {
@@ -792,6 +804,40 @@ mod tests {
             staged_dir.is_dir() && staged_dir.join("nested").exists(),
             "directory .cargo-staged-456 must not be removed"
         );
+    }
+
+    #[test]
+    fn cleanup_install_dirs_sweeps_bin_and_cargo_fork() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path();
+        let exe = format!("cargo{}", env::consts::EXE_SUFFIX);
+        let keep = bin.join(".cargo-fork");
+        fs::create_dir(&keep).unwrap();
+
+        fs::write(bin.join(&exe), b"active").unwrap();
+        fs::write(bin.join("cargo.old.exe"), b"old-bin").unwrap();
+        fs::write(bin.join(".cargo-staged-111"), b"stale-bin").unwrap();
+
+        // In `.cargo-fork`: missing target preserves `cargo.old.exe`, while stale staged file is removed.
+        fs::write(keep.join("cargo.old.exe"), b"old-fork").unwrap();
+        fs::write(keep.join(".cargo-staged-222"), b"stale-fork").unwrap();
+        fs::write(keep.join(".cargo-staged-333.exe"), b"ps1-staged").unwrap();
+
+        cleanup_install_dirs(bin);
+
+        assert!(!bin.join("cargo.old.exe").exists());
+        assert!(!bin.join(".cargo-staged-111").exists());
+        assert!(!keep.join(".cargo-staged-222").exists());
+        assert!(keep.join(".cargo-staged-333.exe").exists());
+        assert!(
+            keep.join("cargo.old.exe").exists(),
+            "backup in .cargo-fork must stay while target is missing"
+        );
+
+        // Once `.cargo-fork/cargo` exists, its old backup is cleaned too.
+        fs::write(keep.join(&exe), b"fork-active").unwrap();
+        cleanup_install_dirs(bin);
+        assert!(!keep.join("cargo.old.exe").exists());
     }
 
     #[test]

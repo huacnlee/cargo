@@ -97,6 +97,53 @@ fn gc_records_build_sizes() {
 }
 
 #[cargo_test]
+fn gc_auto_size_includes_profile_incremental_caches() {
+    let p = project().file("src/main.rs", "fn main() {}").build();
+    let check = |limit| {
+        fork_cargo(&p, "check")
+            .env("CARGO_INCREMENTAL", "1")
+            .env("CARGO_BUILD_GC_MAX_SIZE", limit)
+            .env("CARGO_BUILD_GC_FREQUENCY", "always")
+            .run();
+    };
+    check("auto");
+    let root = shared_build_dir();
+    let incremental = root.join("debug/incremental");
+    let cache = cargo_util::du(&incremental, &[]).unwrap();
+    assert!(cache > 0);
+
+    // Neither an older variant nor an unrelated crate should increase the
+    // budget. Counting either would make the doubled budget fit them both.
+    let live = cargo_util::du(&root.join("debug/build"), &[]).unwrap() + cache;
+    let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    let earlier = filetime::FileTime::from_system_time(earlier);
+    for name in ["foo-old", "bar-other"] {
+        let dir = incremental.join(name);
+        fs::create_dir(&dir).unwrap();
+        let session = dir.join("s-session");
+        fs::File::create(&session)
+            .unwrap()
+            .set_len(2 * live)
+            .unwrap();
+        filetime::set_file_mtime(&session, earlier).unwrap();
+        filetime::set_file_mtime(&dir, earlier).unwrap();
+    }
+
+    // A fresh check must still budget for its cache. Only the two older
+    // directories should be evicted.
+    check("auto");
+    assert_eq!(cargo_util::du(&incremental, &[]).unwrap(), cache);
+    let sizes = fs::read_to_string(root.join(".cargo-gc-sizes")).unwrap();
+    for line in sizes.lines() {
+        let (_, bytes) = line.split_once(' ').unwrap();
+        assert!(bytes.parse::<u64>().unwrap() >= cache, "{sizes}");
+    }
+
+    check("1 B");
+    assert_eq!(cargo_util::du(&incremental, &[]).unwrap(), 0);
+}
+
+#[cargo_test]
 fn gc_keeps_build_script_outputs_above_out_dir() {
     let p = project()
         .file(

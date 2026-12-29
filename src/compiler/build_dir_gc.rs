@@ -260,11 +260,14 @@ fn run_inner(build_runner: &BuildRunner<'_, '_>, build_start: SystemTime) -> Car
     let root = build_runner.bcx.ws.build_dir().into_path_unlocked();
     collect_superseded(build_runner, &live)?;
     record_variants(build_runner)?;
-    let live_bytes = live
+    let mut live_bytes: u64 = live
         .iter()
         .filter(|d| d.starts_with(&root))
-        .map(|d| cargo_util::du(d, &[]).unwrap_or(0))
+        .map(|d| live_dir_bytes(d))
         .sum();
+    if settings.max_size == MaxSize::Auto {
+        live_bytes += live_incremental_bytes(build_runner, settings.max_unused);
+    }
     let largest_build = record_build_size(&root, live_bytes, settings.max_unused)?;
 
     let Some(frequency) = settings.frequency else {
@@ -547,6 +550,66 @@ struct Removed {
     skipped_in_use: bool,
 }
 
+/// Measure regular files as in `cargo_util::du`. This runs once per live unit
+/// and cache on every build, so avoid starting a parallel walker for each.
+fn live_dir_bytes(dir: &Path) -> u64 {
+    walkdir::WalkDir::new(dir)
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry.file_type().is_file())
+        .filter_map(|entry| entry.metadata().ok())
+        .map(|meta| meta.len())
+        .sum()
+}
+
+/// Content-keyed units keep their incremental caches in the profile, outside
+/// the unit directories measured above. Other units already include theirs.
+/// Cargo does not know rustc's `StableCrateId`. Estimate one cache per live
+/// incremental unit, up to the newest `KEEP_INCREMENTAL` per crate that
+/// `collect` can keep. A fresh build still needs this space for the next edit.
+fn live_incremental_bytes(build_runner: &BuildRunner<'_, '_>, max_unused: Duration) -> u64 {
+    let files = build_runner.files();
+    let mut profiles: HashMap<PathBuf, HashMap<String, usize>> = HashMap::default();
+    for unit in build_runner.bcx.unit_graph.keys() {
+        if unit.profile.incremental
+            && files.is_content_keyed(unit)
+            && (unit.mode.generates_executable() || unit.mode.is_check())
+        {
+            let crates = profiles.entry(files.incremental_dir(unit)).or_default();
+            let count = crates.entry(unit.target.crate_name()).or_default();
+            *count = (*count + 1).min(KEEP_INCREMENTAL);
+        }
+    }
+
+    let mut bytes = 0;
+    for (root, mut crates) in profiles {
+        for (dir, last_use) in incremental_dirs(&root).unwrap_or_default() {
+            if let Some(remaining) = crates.get_mut(crate_name(&dir))
+                && *remaining > 0
+                && age(last_use) <= max_unused
+            {
+                *remaining -= 1;
+                bytes += live_dir_bytes(&dir);
+            }
+        }
+    }
+    bytes
+}
+
+/// The incremental caches in a profile, newest first within each crate name.
+fn incremental_dirs(root: &Path) -> CargoResult<Vec<(PathBuf, FileTime)>> {
+    let mut incremental = read_dirs(root)?
+        .into_iter()
+        .map(|dir| {
+            let last_use = newest_child_mtime(&dir);
+            (dir, last_use)
+        })
+        .collect::<Vec<_>>();
+    incremental
+        .sort_by(|(a, a_use), (b, b_use)| crate_name(a).cmp(crate_name(b)).then(b_use.cmp(a_use)));
+    Ok(incremental)
+}
+
 /// Something the collector may remove.
 struct Candidate {
     path: PathBuf,
@@ -611,16 +674,7 @@ fn collect(
         // rustc names these after the crate's `StableCrateId`, which Cargo does
         // not know, so they are aged by when rustc last wrote a session into
         // them. Anything written during this build belongs to it.
-        let mut incremental = read_dirs(&profile.join("incremental"))?
-            .into_iter()
-            .map(|dir| {
-                let last_use = newest_child_mtime(&dir);
-                (dir, last_use)
-            })
-            .collect::<Vec<_>>();
-        incremental.sort_by(|(a, a_use), (b, b_use)| {
-            crate_name(a).cmp(crate_name(b)).then(b_use.cmp(a_use))
-        });
+        let incremental = incremental_dirs(&profile.join("incremental"))?;
         for (i, (dir, last_use)) in incremental.iter().enumerate() {
             let rank = incremental[..i]
                 .iter()
@@ -1407,10 +1461,12 @@ fn build_dir_size(dir: &Path) -> u64 {
     cargo_util::du(dir, &[&format!("!{OUT_LINKS_DIR}")]).unwrap_or(0)
 }
 
-/// The crate name of an `incremental/<crate>-<id>` directory.
+/// The crate name of an `incremental/<crate>-<id>` directory. Since 1.102 rustc
+/// appends another part (`<crate>-<id>-main`), so split at the first `-`: a
+/// crate name has none.
 fn crate_name(dir: &Path) -> &str {
     let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    name.rsplit_once('-').map_or(name, |(krate, _)| krate)
+    name.split_once('-').map_or(name, |(krate, _)| krate)
 }
 
 fn has_package_content(dir: &Path) -> CargoResult<bool> {
@@ -1673,6 +1729,13 @@ mod tests {
         assert!(!over_budget2);
         assert!(!removed2.skipped_in_use);
         fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn crate_names_of_incremental_dirs() {
+        for dir in ["foo_bar-30u1mut28hxzd", "foo_bar-0pjkyhw6yr7ny-main"] {
+            assert_eq!(crate_name(&Path::new("incremental").join(dir)), "foo_bar");
+        }
     }
 
     #[test]

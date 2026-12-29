@@ -74,6 +74,9 @@ pub struct Workspace<'gctx> {
     /// This directory may be shared between multiple workspaces.
     build_dir: Option<Filesystem>,
 
+    /// Common parent of project build directories and `shared-deps`.
+    shared_targets_dir: Filesystem,
+
     /// See [`Workspace::shared_build_dir_root`].
     shared_build_dir_root: OnceCell<Option<PathBuf>>,
 
@@ -221,7 +224,7 @@ impl<'gctx> Workspace<'gctx> {
     /// root and all member packages. It will then validate the workspace
     /// before returning it, so `Ok` is only returned for valid workspaces.
     pub fn new(manifest_path: &Path, gctx: &'gctx GlobalContext) -> CargoResult<Workspace<'gctx>> {
-        let mut ws = Workspace::new_default(manifest_path.to_path_buf(), gctx);
+        let mut ws = Workspace::new_default(manifest_path.to_path_buf(), gctx)?;
 
         if manifest_path.is_relative() {
             bail!(
@@ -232,9 +235,8 @@ impl<'gctx> Workspace<'gctx> {
             ws.root_manifest = ws.find_root(manifest_path)?;
         }
 
-        // Convention over configuration: `./target` and the shared build-dir
-        // are fixed, so flags or env vars (often passed by tools and agents)
-        // cannot scatter build output across the disk.
+        // Tools can request a separate target-dir, but all builds still use
+        // the same cache layout under the selected shared cache home.
         if crate::workspace::features::is_fork_defaults_opt_out() {
             ws.target_dir = gctx.target_dir()?;
             ws.build_dir = gctx.build_dir(ws.root_manifest())?;
@@ -248,7 +250,7 @@ impl<'gctx> Workspace<'gctx> {
             if gctx.build_dir(ws.root_manifest())?.is_some() {
                 gctx.shell().warn(
                     "ignoring the configured build directory (build.build-dir); \
-                     this cargo always uses `~/.cargo/targets`",
+                     use `build.shared-cache-home` to relocate shared builds",
                 )?;
             }
         }
@@ -262,8 +264,8 @@ impl<'gctx> Workspace<'gctx> {
         Ok(ws)
     }
 
-    fn new_default(current_manifest: PathBuf, gctx: &'gctx GlobalContext) -> Workspace<'gctx> {
-        Workspace {
+    fn new_default(current_manifest: PathBuf, gctx: &'gctx GlobalContext) -> CargoResult<Self> {
+        Ok(Workspace {
             gctx,
             current_manifest,
             packages: Packages {
@@ -273,6 +275,7 @@ impl<'gctx> Workspace<'gctx> {
             root_manifest: None,
             target_dir: None,
             build_dir: None,
+            shared_targets_dir: gctx.shared_targets_dir()?,
             shared_build_dir_root: OnceCell::new(),
             members: IndexSet::default(),
             member_ids: HashSet::default(),
@@ -288,7 +291,7 @@ impl<'gctx> Workspace<'gctx> {
             resolve_publish_time: None,
             custom_metadata: None,
             local_overlays: HashMap::default(),
-        }
+        })
     }
 
     /// Creates a "temporary workspace" from one package which only contains
@@ -306,7 +309,7 @@ impl<'gctx> Workspace<'gctx> {
         target_dir: Option<Filesystem>,
         require_optional_deps: bool,
     ) -> CargoResult<Workspace<'gctx>> {
-        let mut ws = Workspace::new_default(package.manifest_path().to_path_buf(), gctx);
+        let mut ws = Workspace::new_default(package.manifest_path().to_path_buf(), gctx)?;
         ws.is_ephemeral = true;
         ws.require_optional_deps = require_optional_deps;
         let id = package.package_id();
@@ -541,14 +544,8 @@ impl<'gctx> Workspace<'gctx> {
         } else {
             // Checkouts of the same project (e.g. many `git worktree`s) share
             // one build-dir so that dependencies are built once.
-            let default = ConfigRootRelativePathTemplate::new(
-                "{cargo-cache-home}/targets/{workspace-name}"
-                    .to_owned()
-                    .into(),
-            );
-            self.gctx()
-                .custom_build_dir(&default, self.root_manifest())
-                .expect("template is correct")
+            self.shared_targets_dir
+                .join(context::workspace_name(self.root_manifest()))
         }
     }
 
@@ -568,11 +565,9 @@ impl<'gctx> Workspace<'gctx> {
             return None;
         }
         Some(
-            self.gctx
-                .cargo_home()
-                .as_path_unlocked()
-                .join("targets")
-                .join("shared-deps"),
+            self.shared_targets_dir
+                .join("shared-deps")
+                .into_path_unlocked(),
         )
     }
 

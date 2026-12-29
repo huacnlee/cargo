@@ -1,6 +1,6 @@
 //! Build units of path packages shared across checkouts of a repository.
 //!
-//! The build-dir of a project lives in `{cargo-cache-home}/targets/` and is
+//! The build-dir of a project lives under the shared cache home's `targets/` and is
 //! shared by all checkouts (worktrees) of its repository. Build units of path
 //! packages would normally mix the checkout's root into their hash, because
 //! the default mtime-based freshness check cannot tell two checkouts with the

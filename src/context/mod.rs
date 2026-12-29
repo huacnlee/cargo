@@ -713,6 +713,20 @@ impl GlobalContext {
         }
     }
 
+    /// Keep the collector's directory separate from other caches in the same home.
+    pub(crate) fn shared_targets_dir(&self) -> CargoResult<Filesystem> {
+        let Some(home) = &self.build_config()?.shared_cache_home else {
+            return Ok(self.cargo_home().join("targets"));
+        };
+        if home.is_empty() {
+            bail!(
+                "`build.shared-cache-home` is set to an empty string in {}",
+                home.definition()
+            );
+        }
+        Ok(Filesystem::new(home.resolve(self.cwd()).join("targets")))
+    }
+
     /// The directory to use for intermediate build artifacts.
     ///
     /// Callers should prefer [`Workspace::build_dir`] instead.
@@ -1580,7 +1594,7 @@ fn registry_name(gctx: &GlobalContext, sid: &SourceId) -> CargoResult<Option<Str
 /// remote, from the repository's main `.git` directory, which every
 /// `git worktree` points back to wherever it is created; outside git, from
 /// the workspace's path.
-fn workspace_name(workspace_manifest_path: &Path) -> String {
+pub(crate) fn workspace_name(workspace_manifest_path: &Path) -> String {
     let root = workspace_manifest_path.parent().unwrap_or(Path::new("."));
     let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
     let git_dir = git_common_dir(&root);

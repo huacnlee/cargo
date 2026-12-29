@@ -149,20 +149,21 @@ directories (2.3 GB and 0.4 GB) plus the shared dependencies (2.2 GB).
 
 ## What changes
 
-- **One build directory per project.** Your crates build in
-  `~/.cargo/targets/<name>-<hash>/`; the hash comes from the repository's
+- **One build directory per project.** By default, your crates build in
+  `~/.cargo/targets/<name>-<hash>/`. The hash comes from the repository's
   `origin` remote (or, without one, its main `.git` directory), so every
   worktree, and every clone of the same repository, lands there wherever it is
   created.
   Binaries still appear in `./target`.
-- **Fixed directories.** `./target` and `~/.cargo/targets` cannot be moved:
-  `--target-dir`, `CARGO_TARGET_DIR`, `build.target-dir` and `build.build-dir`
-  are ignored with a warning, so no flag, env var or tool can scatter build
-  output elsewhere.
+- **Choose where to cache builds.** Set `build.shared-cache-home` or
+  `CARGO_BUILD_SHARED_CACHE_HOME` to put the cache on the same volume as your
+  worktrees so Cargo can hard-link outputs into `./target`. Cargo still warns
+  and ignores `--target-dir`, `CARGO_TARGET_DIR`, `build.target-dir` and
+  `build.build-dir`.
 - **Dependencies are shared by every project.** Registry and git dependencies
-  build once in `~/.cargo/targets/shared-deps/` and are reused by any project
-  that needs the same version, features and profile, the way Go's build cache
-  works. Projects that build them differently (another linker or
+  build once in `shared-deps/` alongside the project directories. Any project
+  that needs the same version, features and profile reuses them, the way Go's
+  build cache works. Projects that build them differently (another linker or
   `RUSTFLAGS`, other values of the variables a build script watches) keep a
   copy each instead of rebuilding each other's. `cargo check`, clippy, rust-analyzer and `cargo doc` use the same
   builds instead of checking each dependency again: after a build, a check
@@ -220,7 +221,24 @@ directories (2.3 GB and 0.4 GB) plus the shared dependencies (2.2 GB).
   and runs the front end on up to 8 threads (`-Zthreads`). Tests and release
   builds keep LLVM.
 
-All of these are defaults. To change one:
+The shared cache home defaults to `CARGO_HOME` (usually `~/.cargo`). Use the
+same absolute cache path and the same spelling of `CARGO_HOME` across worktrees
+so dependencies have consistent source paths. For projects on the D drive,
+you can use the following setting.
+
+```toml
+# ~/.cargo/config.toml
+[build]
+shared-cache-home = "D:/.cache/cargo"
+```
+
+Cargo stores project builds and shared dependencies under
+`D:/.cache/cargo/targets/`. Reserve that subdirectory for Cargo because it
+automatically removes old builds there. The `registry/`, `git/` and `bin/`
+directories stay in `CARGO_HOME`. Changing the setting does not move or clean
+the old build cache.
+
+You can also change the cleanup defaults.
 
 ```toml
 # ~/.cargo/config.toml

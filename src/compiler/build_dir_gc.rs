@@ -46,7 +46,7 @@
 //! unit of each variant still waits the full week.
 //!
 //! In the same pass, the build-dirs of other projects in
-//! `{cargo-cache-home}/targets/` are collected too, since nothing else would
+//! the shared cache home's `targets/` are collected too, since nothing else would
 //! ever collect a project that is not built again (a deleted checkout, a
 //! repository you stopped working on, the worktree of a finished task):
 //!
@@ -924,7 +924,7 @@ fn collect_foreign_outputs(
     Ok(())
 }
 
-/// Collects the build-dirs in `targets` (`{cargo-cache-home}/targets/`)
+/// Collects the build-dirs in the shared cache home's `targets/`
 /// other than `keep`, see the module docs. Only directories Cargo created
 /// (with a `CACHEDIR.TAG`) are considered, and a project a running build has
 /// locked is never removed whole.

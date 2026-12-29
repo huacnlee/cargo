@@ -632,6 +632,9 @@ pub struct CargoBuildConfig {
     pub dep_info_basedir: Option<ConfigRootRelativePath>,
     pub target_dir: Option<ConfigRootRelativePath>,
     pub build_dir: Option<ConfigRootRelativePathTemplate>,
+    /// Base directory for shared builds. Defaults to CARGO_HOME. Only its
+    /// `targets` subdirectory is used for project and dependency builds.
+    pub shared_cache_home: Option<ConfigRootRelativePath>,
     pub incremental: Option<bool>,
     pub target: Option<BuildTargetConfig>,
     pub profile: Option<ProfileName>,
@@ -681,11 +684,11 @@ pub struct BuildDirGcConfig {
     /// 7 days.
     pub shared_max_unused: Option<String>,
     /// Size limit of the build-dir every project shares for registry and git
-    /// dependencies (`{cargo-cache-home}/targets/shared-deps`). Defaults to
+    /// dependencies (`targets/shared-deps` under the shared cache home). Defaults to
     /// 50 GiB; `"none"` disables it.
     pub shared_max_size: Option<String>,
     /// Size limit of the build-dirs of all other projects together in
-    /// `{cargo-cache-home}/targets/`: the least recently built ones are
+    /// the shared cache home's `targets/`: the least recently built ones are
     /// removed whole until they fit, except those built within 6 hours.
     /// While the disk has less than 5% free (at most 20 GiB), they go
     /// whatever their age. Defaults to 50 GiB; `"none"` disables both.

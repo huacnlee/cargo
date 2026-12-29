@@ -1,4 +1,4 @@
-//! Tests for this fork's defaults: fixed target and build directories and
+//! Tests for this fork's defaults: shared builds, a fixed target directory and
 //! the build-dir garbage collector. The rest of the testsuite runs with
 //! `__CARGO_FORK_DEFAULTS_OPT_OUT=1`; these tests remove it.
 
@@ -19,7 +19,10 @@ fn fork_cargo(p: &Project, args: &str) -> Execs {
 
 /// The shared build-dir of the `foo` project.
 fn shared_build_dir() -> PathBuf {
-    let targets = paths::cargo_home().join("targets");
+    project_build_dir(paths::cargo_home().join("targets"))
+}
+
+fn project_build_dir(targets: PathBuf) -> PathBuf {
     let mut dirs = fs::read_dir(&targets)
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -46,7 +49,7 @@ fn target_dir_cannot_be_moved() {
         .env("CARGO_TARGET_DIR", "env-dir")
         .with_stderr_data(str![[r#"
 [WARNING] ignoring the configured target directory (--target-dir, CARGO_TARGET_DIR, build.target-dir); this cargo always uses `./target`
-[WARNING] ignoring the configured build directory (build.build-dir); this cargo always uses `~/.cargo/targets`
+[WARNING] ignoring the configured build directory (build.build-dir); use `build.shared-cache-home` to relocate shared builds
 [COMPILING] foo v0.0.1 ([ROOT]/foo)
 [FINISHED] `dev` profile [unoptimized + partial debuginfo] target(s) in [ELAPSED]s
 
@@ -59,6 +62,92 @@ fn target_dir_cannot_be_moved() {
     }
     assert!(shared_build_dir().join("debug/build").is_dir());
     assert!(!p.root().join("target/debug/build").exists());
+}
+
+fn project_with_shared_cache_home() -> Project {
+    Package::new("bar", "1.0.0").publish();
+    project()
+        .file(
+            "Cargo.toml",
+            &format!(
+                "{}\n[dependencies]\nbar = '1'",
+                basic_manifest("foo", "0.1.0")
+            ),
+        )
+        .file("src/main.rs", "fn main() {}")
+        .file(
+            ".cargo/config.toml",
+            "[build]\nshared-cache-home = '../my cache'",
+        )
+        .build()
+}
+
+#[cargo_test]
+fn shared_cache_home_moves_project_and_dependency_builds_together() {
+    let p = project_with_shared_cache_home();
+    let home = paths::root().join("my cache");
+    let targets = home.join("targets");
+    fork_cargo(&p, "build")
+        .cwd(p.root().join("src"))
+        .env("CARGO_BUILD_GC_FREQUENCY", "always")
+        .run();
+    assert!(targets.join("shared-deps/debug/build/bar").is_dir());
+    let dir = project_build_dir(targets);
+    assert!(dir.join("debug/build/foo").is_dir());
+    assert!(dir.join(".cargo-gc-sizes").is_file());
+    assert!(p.bin("foo").is_file());
+    assert!(!paths::cargo_home().join("targets").exists());
+    assert!(!home.join("registry").exists());
+}
+
+#[cargo_test]
+fn shared_cache_home_collects_only_its_own_targets() {
+    let p = project_with_shared_cache_home();
+    let home = paths::root().join("my cache");
+    let idle = home.join("targets/idle-project");
+    let sibling = home.join("sccache");
+    let old = paths::cargo_home().join("targets/old-project");
+    for dir in [&idle, &sibling, &old] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("CACHEDIR.TAG"), "").unwrap();
+        let sizes = dir.join(".cargo-gc-sizes");
+        fs::write(&sizes, "").unwrap();
+        sizes.move_into_the_past();
+    }
+    fork_cargo(&p, "build")
+        .env("CARGO_BUILD_GC_SHARED_MAX_UNUSED", "1 minute")
+        .env("CARGO_BUILD_GC_FREQUENCY", "always")
+        .run();
+    assert!(!idle.exists());
+    assert!(sibling.join("CACHEDIR.TAG").is_file());
+    assert!(old.join("CACHEDIR.TAG").is_file());
+}
+
+#[cargo_test]
+fn shared_cache_home_env_overrides_config_without_enabling_shared_deps() {
+    let p = project_with_shared_cache_home();
+    let home = paths::root().join("env cache");
+    fork_cargo(&p, "build")
+        .env("CARGO_BUILD_SHARED_CACHE_HOME", &home)
+        .env("CARGO_SHARED_DEPS", "0")
+        .run();
+    assert!(!paths::root().join("my cache").exists());
+    assert!(!home.join("targets/shared-deps").exists());
+    let dir = project_build_dir(home.join("targets"));
+    assert!(dir.join("debug/build/bar").is_dir());
+}
+
+#[cargo_test]
+fn empty_shared_cache_home_is_rejected() {
+    let p = project().file("src/main.rs", "fn main() {}").build();
+    fork_cargo(&p, "build")
+        .env("CARGO_BUILD_SHARED_CACHE_HOME", "")
+        .with_status(101)
+        .with_stderr_data(str![[r#"
+[ERROR] `build.shared-cache-home` is set to an empty string in environment variable `CARGO_BUILD_SHARED_CACHE_HOME`
+
+"#]])
+        .run();
 }
 
 #[cargo_test]

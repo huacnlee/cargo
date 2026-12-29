@@ -315,6 +315,17 @@
             }
           ]
         },
+        "shared-cache-home": {
+          "description": "Base directory for shared builds. Defaults to CARGO_HOME. Only its\n`targets` subdirectory is used for project and dependency builds.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConfigRootRelativePath"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "incremental": {
           "type": [
             "boolean",
@@ -652,14 +663,14 @@
           ]
         },
         "shared-max-size": {
-          "description": "Size limit of the build-dir every project shares for registry and git\ndependencies (`{cargo-cache-home}/targets/shared-deps`). Defaults to\n50 GiB; `\"none\"` disables it.",
+          "description": "Size limit of the build-dir every project shares for registry and git\ndependencies (`targets/shared-deps` under the shared cache home). Defaults to\n50 GiB; `\"none\"` disables it.",
           "type": [
             "string",
             "null"
           ]
         },
         "projects-max-size": {
-          "description": "Size limit of the build-dirs of all other projects together in\n`{cargo-cache-home}/targets/`: the least recently built ones are\nremoved whole until they fit, except those built within 6 hours.\nWhile the disk has less than 5% free (at most 20 GiB), they go\nwhatever their age. Defaults to 50 GiB; `\"none\"` disables both.",
+          "description": "Size limit of the build-dirs of all other projects together in\nthe shared cache home's `targets/`: the least recently built ones are\nremoved whole until they fit, except those built within 6 hours.\nWhile the disk has less than 5% free (at most 20 GiB), they go\nwhatever their age. Defaults to 50 GiB; `\"none\"` disables both.",
           "type": [
             "string",
             "null"

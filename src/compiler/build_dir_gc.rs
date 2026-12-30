@@ -2965,7 +2965,8 @@ mod tests {
                 .unwrap();
             assert!(
                 output.status.success(),
-                "mklink /J failed: {}",
+                "mklink /J failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr)
             );
             assert!(same_volume(&a, &junction));

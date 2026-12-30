@@ -97,6 +97,77 @@ fn gc_records_build_sizes() {
 }
 
 #[cargo_test]
+fn gc_keeps_copied_output_with_old_mtime_when_unit_exists() {
+    fn backdate_tree(dir: &std::path::Path, time: filetime::FileTime) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                backdate_tree(&path, time);
+            } else if meta.is_file() {
+                let _ = filetime::set_file_mtime(&path, time);
+            }
+        }
+    }
+
+    let p = project()
+        .file("src/main.rs", r#"fn main() { println!("hello"); }"#)
+        .build();
+    fork_cargo(&p, "build").run();
+
+    let bin = p.bin("foo");
+    let pdb = bin.with_extension("pdb");
+    let dep = bin.with_extension("d");
+    assert!(bin.is_file());
+    let had_pdb = pdb.is_file();
+
+    let replace_with_copy = |path: &std::path::Path| {
+        let perms = fs::metadata(path).unwrap().permissions();
+        let bytes = fs::read(path).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::write(path, bytes).unwrap();
+        fs::set_permissions(path, perms).unwrap();
+    };
+    replace_with_copy(&bin);
+    if had_pdb {
+        replace_with_copy(&pdb);
+    }
+
+    let now = filetime::FileTime::now().unix_seconds();
+    let older_src = filetime::FileTime::from_unix_time(now - 3 * 24 * 3600, 0);
+    let old = filetime::FileTime::from_unix_time(now - 2 * 24 * 3600, 0);
+    filetime::set_file_mtime(p.root().join("Cargo.toml"), older_src).unwrap();
+    filetime::set_file_mtime(p.root().join("src/main.rs"), older_src).unwrap();
+    backdate_tree(&shared_build_dir(), old);
+    filetime::set_file_mtime(&bin, old).unwrap();
+    if had_pdb {
+        filetime::set_file_mtime(&pdb, old).unwrap();
+    }
+    if dep.is_file() {
+        filetime::set_file_mtime(&dep, old).unwrap();
+    }
+
+    fork_cargo(&p, "build")
+        .env("CARGO_BUILD_GC_FREQUENCY", "always")
+        .run();
+    assert!(bin.is_file(), "copied output was removed by build GC");
+    if had_pdb {
+        assert!(pdb.is_file(), "copied pdb was removed by build GC");
+    }
+
+    fork_cargo(&p, "run")
+        .env("CARGO_BUILD_GC_FREQUENCY", "always")
+        .with_stdout_data("hello\n")
+        .run();
+    assert!(bin.is_file(), "copied output was removed during cargo run");
+}
+
+#[cargo_test]
 fn gc_keeps_build_script_outputs_above_out_dir() {
     let p = project()
         .file(

@@ -250,10 +250,16 @@ fn run_inner(build_runner: &BuildRunner<'_, '_>, build_start: SystemTime) -> Car
     let now = FileTime::now();
     let files = build_runner.files();
     let mut live = HashSet::default();
+    let mut live_outputs = HashSet::default();
     for unit in build_runner.bcx.unit_graph.keys() {
         let dir = files.build_unit_dir(unit);
         if live.insert(dir.clone()) && dir.is_dir() {
             touch(&dir.join(LAST_USE_FILE), now)?;
+        }
+        for output in build_runner.outputs(unit)?.iter() {
+            if let Some(ref dst) = output.hardlink {
+                live_outputs.insert(dst.clone());
+            }
         }
     }
 
@@ -313,7 +319,13 @@ fn run_inner(build_runner: &BuildRunner<'_, '_>, build_start: SystemTime) -> Car
         if dir == root {
             collect_variants(&root, settings.shared_max_unused)?;
             let target_dir = ws.target_dir().into_path_unlocked();
-            collect_orphan_outputs(&target_dir, settings.max_unused, &mut removed)?;
+            collect_orphan_outputs(
+                &target_dir,
+                &root,
+                &live_outputs,
+                settings.max_unused,
+                &mut removed,
+            )?;
             if !root.starts_with(&target_dir) {
                 collect_foreign_outputs(&target_dir, FOREIGN_OUTPUTS_MAX_UNUSED, &mut removed)?;
             }
@@ -872,11 +884,61 @@ fn file_link_count(path: &Path, meta: &fs::Metadata) -> Option<u64> {
 }
 
 #[cfg(any(unix, windows))]
+fn same_volume(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(meta_a), Ok(meta_b)) = (fs::metadata(a), fs::metadata(b)) else {
+            return false;
+        };
+        meta_a.dev() == meta_b.dev()
+    }
+    #[cfg(windows)]
+    {
+        use std::fs::OpenOptions;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle,
+        };
+
+        fn volume_serial_number(path: &Path) -> Option<u32> {
+            let file = OpenOptions::new()
+                .access_mode(0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)
+                .ok()?;
+            let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+            if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+                return None;
+            }
+            Some(info.dwVolumeSerialNumber)
+        }
+
+        matches!(
+            (volume_serial_number(a), volume_serial_number(b)),
+            (Some(vol_a), Some(vol_b)) if vol_a == vol_b
+        )
+    }
+}
+
+#[cfg(any(unix, windows))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum DepInfoKey {
     #[cfg(windows)]
     CaseInsensitive(String),
     Exact(std::ffi::OsString),
+}
+
+#[cfg(any(unix, windows))]
+fn live_output_key(path: &Path) -> DepInfoKey {
+    let normalized: PathBuf = path.components().collect();
+    #[cfg(windows)]
+    if let Some(s) = normalized.to_str() {
+        return DepInfoKey::CaseInsensitive(s.to_lowercase());
+    }
+    DepInfoKey::Exact(normalized.into_os_string())
 }
 
 #[cfg(any(unix, windows))]
@@ -968,111 +1030,150 @@ fn dep_info_for(
 /// that have not changed for `max_unused`, with their dep-info files.
 ///
 /// Outputs are hard links to a unit's files, so one with a single link is all
-/// that is left of a unit the collector removed. Where Cargo had to copy
-/// instead (another file system), every output has a single link; a build
-/// links those it still needs again.
+/// that is left of a unit the collector removed. When the target-dir and
+/// build-dir are on different volumes Cargo must copy instead of hard-linking,
+/// so every output has a single link and this pass is skipped. Outputs of the
+/// build that just ran (`live_outputs`) are never removed even if they are
+/// single-link copies with an old mtime.
 fn collect_orphan_outputs(
     target_dir: &Path,
+    build_dir: &Path,
+    live_outputs: &HashSet<PathBuf>,
     max_unused: Duration,
     removed: &mut Removed,
 ) -> CargoResult<()> {
     #[cfg(any(unix, windows))]
     {
-        use cargo_util::collections::HashMap;
+        collect_orphan_outputs_with(
+            target_dir,
+            build_dir,
+            live_outputs,
+            max_unused,
+            removed,
+            same_volume,
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target_dir, build_dir, live_outputs, max_unused, removed);
+        Ok(())
+    }
+}
 
-        // A profile dir is where Cargo keeps its `.cargo-lock`.
-        let mut profiles = Vec::new();
-        for dir in read_dirs(target_dir)? {
-            if dir.join(".cargo-lock").is_file() {
-                profiles.push(dir);
-            } else {
-                profiles.extend(
-                    read_dirs(&dir)?
-                        .into_iter()
-                        .filter(|d| d.join(".cargo-lock").is_file()),
-                );
-            }
+#[cfg(any(unix, windows))]
+fn collect_orphan_outputs_with(
+    target_dir: &Path,
+    build_dir: &Path,
+    live_outputs: &HashSet<PathBuf>,
+    max_unused: Duration,
+    removed: &mut Removed,
+    is_same_volume: impl Fn(&Path, &Path) -> bool,
+) -> CargoResult<()> {
+    use cargo_util::collections::HashMap;
+
+    if !is_same_volume(target_dir, build_dir) {
+        return Ok(());
+    }
+
+    let live_output_keys: HashSet<DepInfoKey> =
+        live_outputs.iter().map(|p| live_output_key(p)).collect();
+
+    // A profile dir is where Cargo keeps its `.cargo-lock`.
+    let mut profiles = Vec::new();
+    for dir in read_dirs(target_dir)? {
+        if dir.join(".cargo-lock").is_file() {
+            profiles.push(dir);
+        } else {
+            profiles.extend(
+                read_dirs(&dir)?
+                    .into_iter()
+                    .filter(|d| d.join(".cargo-lock").is_file()),
+            );
         }
-        for profile in profiles {
-            for dir in [profile.clone(), profile.join("examples")] {
-                let Ok(entries) = fs::read_dir(&dir) else {
+    }
+    for profile in profiles {
+        for dir in [profile.clone(), profile.join("examples")] {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            if !is_same_volume(&dir, build_dir) {
+                continue;
+            }
+            let entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+
+            let mut exact_dep_infos: HashMap<DepInfoKey, Vec<PathBuf>> = HashMap::default();
+            let mut pdb_dep_infos: HashMap<String, Vec<PathBuf>> = HashMap::default();
+            for path in &entries {
+                if !has_extension(path, "d") {
+                    continue;
+                }
+                let Ok(meta) = fs::symlink_metadata(path) else {
                     continue;
                 };
-                let entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-
-                let mut exact_dep_infos: HashMap<DepInfoKey, Vec<PathBuf>> = HashMap::default();
-                let mut pdb_dep_infos: HashMap<String, Vec<PathBuf>> = HashMap::default();
-                for path in &entries {
-                    if !has_extension(path, "d") {
-                        continue;
-                    }
-                    let Ok(meta) = fs::symlink_metadata(path) else {
-                        continue;
-                    };
-                    if !meta.is_file() {
-                        continue;
-                    }
-                    let Some(stem) = path.file_stem() else {
-                        continue;
-                    };
-                    exact_dep_infos
-                        .entry(exact_dep_info_key(stem))
-                        .or_default()
-                        .push(path.clone());
-                    if let Some(key) = pdb_dep_info_key(stem) {
-                        pdb_dep_infos.entry(key).or_default().push(path.clone());
-                    }
-                }
-                if exact_dep_infos.is_empty() {
+                if !meta.is_file() {
                     continue;
                 }
+                let Some(stem) = path.file_stem() else {
+                    continue;
+                };
+                exact_dep_infos
+                    .entry(exact_dep_info_key(stem))
+                    .or_default()
+                    .push(path.clone());
+                if let Some(key) = pdb_dep_info_key(stem) {
+                    pdb_dep_infos.entry(key).or_default().push(path.clone());
+                }
+            }
+            if exact_dep_infos.is_empty() {
+                continue;
+            }
 
-                let mut touched_dep_infos: HashSet<PathBuf> = HashSet::default();
-                let mut kept_dep_infos: HashSet<PathBuf> = HashSet::default();
-                for path in &entries {
-                    if has_extension(path, "d") {
-                        continue;
+            let mut touched_dep_infos: HashSet<PathBuf> = HashSet::default();
+            let mut kept_dep_infos: HashSet<PathBuf> = HashSet::default();
+            for path in &entries {
+                if has_extension(path, "d") {
+                    continue;
+                }
+                // Only what Cargo put there: an output has its dep-info.
+                let Some(dep_info) = dep_info_for(path, &exact_dep_infos, &pdb_dep_infos) else {
+                    continue;
+                };
+                if live_output_keys.contains(&live_output_key(path)) {
+                    kept_dep_infos.insert(dep_info);
+                    continue;
+                }
+                let Ok(meta) = fs::symlink_metadata(path) else {
+                    kept_dep_infos.insert(dep_info);
+                    continue;
+                };
+                if !meta.is_file()
+                    || file_link_count(path, &meta) != Some(1)
+                    || age(FileTime::from_last_modification_time(&meta)) <= max_unused
+                {
+                    kept_dep_infos.insert(dep_info);
+                    continue;
+                }
+                debug!("build.gc removing orphan output {}", path.display());
+                match paths::remove_file(path) {
+                    Ok(()) => {
+                        removed.count += 1;
+                        removed.bytes += meta.len();
+                        touched_dep_infos.insert(dep_info);
                     }
-                    // Only what Cargo put there: an output has its dep-info.
-                    let Some(dep_info) = dep_info_for(path, &exact_dep_infos, &pdb_dep_infos)
-                    else {
-                        continue;
-                    };
-                    let Ok(meta) = fs::symlink_metadata(path) else {
+                    Err(err) => {
+                        debug!("build.gc skipping orphan output {}: {err}", path.display());
                         kept_dep_infos.insert(dep_info);
-                        continue;
-                    };
-                    if !meta.is_file()
-                        || file_link_count(path, &meta) != Some(1)
-                        || age(FileTime::from_last_modification_time(&meta)) <= max_unused
-                    {
-                        kept_dep_infos.insert(dep_info);
-                        continue;
-                    }
-                    debug!("build.gc removing orphan output {}", path.display());
-                    match paths::remove_file(path) {
-                        Ok(()) => {
-                            removed.count += 1;
-                            removed.bytes += meta.len();
-                            touched_dep_infos.insert(dep_info);
-                        }
-                        Err(err) => {
-                            debug!("build.gc skipping orphan output {}: {err}", path.display());
-                            kept_dep_infos.insert(dep_info);
-                        }
                     }
                 }
+            }
 
-                for dep_info in touched_dep_infos {
-                    if !kept_dep_infos.contains(&dep_info) {
-                        let _ = fs::remove_file(&dep_info);
-                    }
+            for dep_info in touched_dep_infos {
+                if !kept_dep_infos.contains(&dep_info) {
+                    let _ = fs::remove_file(&dep_info);
                 }
             }
         }
     }
-    #[cfg(not(any(unix, windows)))]
-    let _ = (target_dir, max_unused, removed);
     Ok(())
 }
 
@@ -2351,7 +2452,8 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("build-dir-gc-orphans-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let profile = tmp.join("target/debug");
-        let unit = tmp.join("build-dir/unit");
+        let build_dir = tmp.join("build-dir");
+        let unit = build_dir.join("unit");
         fs::create_dir_all(profile.join("examples")).unwrap();
         fs::create_dir_all(&unit).unwrap();
         fs::write(profile.join(".cargo-lock"), "").unwrap();
@@ -2374,7 +2476,14 @@ mod tests {
 
         let mut removed = Removed::default();
         let day = Duration::from_secs(24 * 3600);
-        collect_orphan_outputs(&tmp.join("target"), day, &mut removed).unwrap();
+        collect_orphan_outputs(
+            &tmp.join("target"),
+            &build_dir,
+            &HashSet::default(),
+            day,
+            &mut removed,
+        )
+        .unwrap();
         let result = (
             orphan.exists(),
             orphan.with_extension("d").exists(),
@@ -2396,7 +2505,9 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&tmp);
         let profile = tmp.join("target/debug");
+        let build_dir = tmp.join("build-dir");
         fs::create_dir_all(&profile).unwrap();
+        fs::create_dir_all(&build_dir).unwrap();
         fs::write(profile.join(".cargo-lock"), "").unwrap();
 
         let exe = profile.join("old.exe");
@@ -2411,7 +2522,14 @@ mod tests {
 
         let mut removed = Removed::default();
         let day = Duration::from_secs(24 * 3600);
-        collect_orphan_outputs(&tmp.join("target"), day, &mut removed).unwrap();
+        collect_orphan_outputs(
+            &tmp.join("target"),
+            &build_dir,
+            &HashSet::default(),
+            day,
+            &mut removed,
+        )
+        .unwrap();
         let result = (exe.exists(), pdb.exists(), dep.exists(), removed.count);
         let _ = fs::remove_dir_all(&tmp);
         assert_eq!(result, (false, false, false, 2));
@@ -2426,7 +2544,9 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&tmp);
         let profile = tmp.join("target/debug");
+        let build_dir = tmp.join("build-dir");
         fs::create_dir_all(&profile).unwrap();
+        fs::create_dir_all(&build_dir).unwrap();
         fs::write(profile.join(".cargo-lock"), "").unwrap();
 
         let exe = profile.join("my-app.exe");
@@ -2443,7 +2563,14 @@ mod tests {
 
         let mut removed = Removed::default();
         let day = Duration::from_secs(24 * 3600);
-        collect_orphan_outputs(&tmp.join("target"), day, &mut removed).unwrap();
+        collect_orphan_outputs(
+            &tmp.join("target"),
+            &build_dir,
+            &HashSet::default(),
+            day,
+            &mut removed,
+        )
+        .unwrap();
         let result = (
             exe.exists(),
             pdb.exists(),
@@ -2464,7 +2591,8 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&tmp);
         let profile = tmp.join("target/debug");
-        let unit = tmp.join("build-dir/unit");
+        let build_dir = tmp.join("build-dir");
+        let unit = build_dir.join("unit");
         fs::create_dir_all(&profile).unwrap();
         fs::create_dir_all(&unit).unwrap();
         fs::write(profile.join(".cargo-lock"), "").unwrap();
@@ -2482,7 +2610,14 @@ mod tests {
 
         let mut removed = Removed::default();
         let day = Duration::from_secs(24 * 3600);
-        collect_orphan_outputs(&tmp.join("target"), day, &mut removed).unwrap();
+        collect_orphan_outputs(
+            &tmp.join("target"),
+            &build_dir,
+            &HashSet::default(),
+            day,
+            &mut removed,
+        )
+        .unwrap();
         let result = (exe.exists(), pdb.exists(), dep.exists(), removed.count);
         let _ = fs::remove_dir_all(&tmp);
         assert_eq!(result, (true, false, true, 1));
@@ -2495,7 +2630,9 @@ mod tests {
             std::env::temp_dir().join(format!("build-dir-gc-orphans-dwp-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let profile = tmp.join("target/debug");
+        let build_dir = tmp.join("build-dir");
         fs::create_dir_all(&profile).unwrap();
+        fs::create_dir_all(&build_dir).unwrap();
         fs::write(profile.join(".cargo-lock"), "").unwrap();
 
         let so = profile.join("libfoo.so");
@@ -2510,7 +2647,14 @@ mod tests {
 
         let mut removed = Removed::default();
         let day = Duration::from_secs(24 * 3600);
-        collect_orphan_outputs(&tmp.join("target"), day, &mut removed).unwrap();
+        collect_orphan_outputs(
+            &tmp.join("target"),
+            &build_dir,
+            &HashSet::default(),
+            day,
+            &mut removed,
+        )
+        .unwrap();
         let result = (so.exists(), dwp.exists(), dep.exists(), removed.count);
         let _ = fs::remove_dir_all(&tmp);
         assert_eq!(result, (false, false, false, 2));
@@ -2529,7 +2673,9 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&tmp);
         let profile = tmp.join("target/debug");
+        let build_dir = tmp.join("build-dir");
         fs::create_dir_all(&profile).unwrap();
+        fs::create_dir_all(&build_dir).unwrap();
         fs::write(profile.join(".cargo-lock"), "").unwrap();
 
         let busy = profile.join("busy.exe");
@@ -2552,7 +2698,14 @@ mod tests {
 
         let mut removed = Removed::default();
         let day = Duration::from_secs(24 * 3600);
-        collect_orphan_outputs(&tmp.join("target"), day, &mut removed).unwrap();
+        collect_orphan_outputs(
+            &tmp.join("target"),
+            &build_dir,
+            &HashSet::default(),
+            day,
+            &mut removed,
+        )
+        .unwrap();
         let result = (
             busy.exists(),
             busy_dep.exists(),
@@ -2574,7 +2727,9 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&tmp);
         let profile = tmp.join("target/debug");
+        let build_dir = tmp.join("build-dir");
         fs::create_dir_all(&profile).unwrap();
+        fs::create_dir_all(&build_dir).unwrap();
         fs::write(profile.join(".cargo-lock"), "").unwrap();
 
         let dep = profile.join("foo.d");
@@ -2587,7 +2742,14 @@ mod tests {
 
         let mut removed = Removed::default();
         let day = Duration::from_secs(24 * 3600);
-        collect_orphan_outputs(&tmp.join("target"), day, &mut removed).unwrap();
+        collect_orphan_outputs(
+            &tmp.join("target"),
+            &build_dir,
+            &HashSet::default(),
+            day,
+            &mut removed,
+        )
+        .unwrap();
         let result = (user_file.exists(), dep.exists(), removed.count);
         let _ = fs::remove_dir_all(&tmp);
         assert_eq!(result, (true, true, 0));
@@ -2606,7 +2768,9 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&tmp);
         let profile = tmp.join("target/debug");
+        let build_dir = tmp.join("build-dir");
         fs::create_dir_all(&profile).unwrap();
+        fs::create_dir_all(&build_dir).unwrap();
         fs::write(profile.join(".cargo-lock"), "").unwrap();
 
         let foo_dep = profile.join("foo.d");
@@ -2622,7 +2786,14 @@ mod tests {
 
         let mut removed = Removed::default();
         let day = Duration::from_secs(24 * 3600);
-        collect_orphan_outputs(&tmp.join("target"), day, &mut removed).unwrap();
+        collect_orphan_outputs(
+            &tmp.join("target"),
+            &build_dir,
+            &HashSet::default(),
+            day,
+            &mut removed,
+        )
+        .unwrap();
         let result = (
             foo_dep.exists(),
             foo_exe.exists(),
@@ -2662,6 +2833,146 @@ mod tests {
             exact_dep_info_key(OsStr::new("Foo")),
             exact_dep_info_key(OsStr::new("foo"))
         );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn orphan_outputs_keeps_live_copy_with_old_mtime() {
+        let tmp = std::env::temp_dir().join(format!(
+            "build-dir-gc-orphans-live-copy-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let profile = tmp.join("target/debug");
+        let build_dir = tmp.join("build-dir");
+        let unit = build_dir.join("unit");
+        fs::create_dir_all(&profile).unwrap();
+        fs::create_dir_all(&unit).unwrap();
+        fs::write(profile.join(".cargo-lock"), "").unwrap();
+        fs::write(unit.join("app.exe"), "bin").unwrap();
+
+        let app_exe = profile.join("app.exe");
+        let app_pdb = profile.join("app.pdb");
+        let app_dep = profile.join("app.d");
+        let stale_exe = profile.join("stale.exe");
+        let stale_dep = profile.join("stale.d");
+        fs::write(&app_exe, "bin").unwrap();
+        fs::write(&app_pdb, "pdb").unwrap();
+        fs::write(&app_dep, "").unwrap();
+        fs::write(&stale_exe, "old").unwrap();
+        fs::write(&stale_dep, "").unwrap();
+        for p in [&app_exe, &app_pdb, &app_dep, &stale_exe, &stale_dep] {
+            filetime::set_file_mtime(p, days_ago(3)).unwrap();
+        }
+
+        let mut live_outputs = HashSet::default();
+        live_outputs.insert(app_exe.clone());
+        live_outputs.insert(app_pdb.clone());
+
+        let mut removed = Removed::default();
+        let day = Duration::from_secs(24 * 3600);
+        collect_orphan_outputs(
+            &tmp.join("target"),
+            &build_dir,
+            &live_outputs,
+            day,
+            &mut removed,
+        )
+        .unwrap();
+        let result = (
+            app_exe.exists(),
+            app_pdb.exists(),
+            app_dep.exists(),
+            stale_exe.exists(),
+            stale_dep.exists(),
+            removed.count,
+        );
+        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(result, (true, true, true, false, false, 1));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn orphan_outputs_skips_different_volume_copy_with_old_mtime() {
+        let tmp = std::env::temp_dir().join(format!(
+            "build-dir-gc-orphans-diff-vol-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let profile = tmp.join("target/debug");
+        let build_dir = tmp.join("build-dir");
+        let unit = build_dir.join("unit");
+        fs::create_dir_all(&profile).unwrap();
+        fs::create_dir_all(&unit).unwrap();
+        fs::write(profile.join(".cargo-lock"), "").unwrap();
+        fs::write(unit.join("app.exe"), "bin").unwrap();
+
+        let app_exe = profile.join("app.exe");
+        let app_pdb = profile.join("app.pdb");
+        let app_dep = profile.join("app.d");
+        fs::write(&app_exe, "bin").unwrap();
+        fs::write(&app_pdb, "pdb").unwrap();
+        fs::write(&app_dep, "").unwrap();
+        for p in [&app_exe, &app_pdb, &app_dep] {
+            filetime::set_file_mtime(p, days_ago(3)).unwrap();
+        }
+
+        let mut removed = Removed::default();
+        let day = Duration::from_secs(24 * 3600);
+        collect_orphan_outputs_with(
+            &tmp.join("target"),
+            &build_dir,
+            &HashSet::default(),
+            day,
+            &mut removed,
+            |_, _| false,
+        )
+        .unwrap();
+        let result = (
+            app_exe.exists(),
+            app_pdb.exists(),
+            app_dep.exists(),
+            removed.count,
+        );
+        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(result, (true, true, true, 0));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn same_volume_same_tree_and_missing_path() {
+        let tmp =
+            std::env::temp_dir().join(format!("build-dir-gc-same-volume-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let a = tmp.join("a");
+        let b = tmp.join("b");
+        let missing = tmp.join("missing");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+
+        assert!(same_volume(&a, &b));
+        assert!(!same_volume(&a, &missing));
+        assert!(!same_volume(&missing, &b));
+
+        #[cfg(windows)]
+        {
+            let junction = tmp.join("junction");
+            let output = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junction)
+                .arg(&b)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "mklink /J failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(same_volume(&a, &junction));
+            let _ = fs::remove_dir(&junction);
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

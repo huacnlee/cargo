@@ -218,14 +218,16 @@ directories (2.3 GB and 0.4 GB) plus the shared dependencies (2.2 GB).
   (`-Zembed-metadata=no`, as upstream does for a nightly Cargo). Builds write
   less and dependencies take less space.
 - **The compiler's front end uses free cores.** Type checking and borrow
-  checking of one crate run on up to 8 threads (`-Zthreads`), on nightly and
+  checking of one crate run on up to 4 threads (`-Zthreads`), on nightly and
   on stable from Rust 1.99. A crate gets its share of the build's jobs (`-j`)
-  when it starts: up to 8 when it compiles alone, as the large crates that
-  everything waits for often do, and one when many compile beside it. An edit
-  uses one: it starts from the incremental cache and gains nothing from more.
-  So does a release build on stable, because the flag is still unstable there.
-  With a `RUSTC_WRAPPER` crates without an incremental cache always get the
-  same number, so compiler caches still hit.
+  when it starts: up to 4 when it compiles alone, as the large crates that
+  everything waits for often do, and one when many compile beside it. While
+  another Cargo with the same `CARGO_HOME` builds, every crate gets one, as
+  more would take memory and save no time. An edit uses one too: it starts from
+  the incremental cache and gains nothing from more. So does a release build on
+  stable, because the flag is still unstable there, and a build on stable with
+  a `RUSTC_WRAPPER`, whose compiler cache needs the same arguments every time.
+  On nightly a wrapper gets the same number every time, up to 4.
   The idea is from [whizzler](https://github.com/WhizzleWhizzle/whizzler). On
   stable both flags go through `RUSTC_BOOTSTRAP=1` with no `#![feature]`
   allowed; if you set `RUSTC_BOOTSTRAP` yourself, neither is used.

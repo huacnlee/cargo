@@ -46,6 +46,7 @@ mod locking;
 mod lto;
 mod output_depinfo;
 mod output_sbom;
+mod running_cargos;
 pub mod rustdoc;
 pub(crate) mod shared_storage;
 mod shared_units;
@@ -419,6 +420,10 @@ fn rustc(
 ) -> CargoResult<Work> {
     let dep_links = DepLinks::new(build_runner, unit)?;
     let frontend_threads = FrontendThreads::new(build_runner, unit);
+    let running_cargo = build_runner
+        .running_cargo
+        .clone()
+        .expect("set when the build starts");
     let mut rustc = prepare_rustc(build_runner, unit, dep_links.as_ref())?;
     let dep_links = dep_links.map(|links| (links.dir, links.files));
 
@@ -583,7 +588,7 @@ fn rustc(
 
         let (_active, active) = ActiveRustc::start();
         if let Some(threads) = &frontend_threads {
-            let threads = threads.share(active, compiled_before);
+            let threads = threads.share(active, compiled_before, || running_cargo.is_alone());
             if threads > 1 {
                 rustc.arg(format!("-Zthreads={threads}"));
             }
@@ -1549,6 +1554,10 @@ fn add_error_format_and_color(build_runner: &BuildRunner<'_, '_>, cmd: &mut Proc
     }
 }
 
+/// Most threads for the front end of one crate. More than this cost CPU time
+/// and memory without saving much time.
+const MAX_FRONTEND_THREADS: usize = 4;
+
 /// Threads for rustc's parallel frontend, which helps most with large crates
 /// that otherwise keep a single core busy.
 struct FrontendThreads {
@@ -1585,6 +1594,8 @@ impl FrontendThreads {
             return None;
         }
         let jobs = bcx.jobs() as usize;
+        let nightly = matches!(bcx.rustc().version.pre.as_str(), "nightly" | "dev");
+        let wrapped = bcx.rustc().wrapper.is_some();
         let threads = match bcx.gctx.get_env("CARGO_RUSTC_THREADS") {
             Ok(n) => FrontendThreads {
                 max: n.parse().ok()?,
@@ -1593,17 +1604,14 @@ impl FrontendThreads {
             },
             // What a stable release build ships should not depend on a part of
             // rustc that is still unstable. LLVM takes most of its time anyway.
-            Err(_)
-                if unit.profile.root == ProfileRoot::Release
-                    && !matches!(bcx.rustc().version.pre.as_str(), "nightly" | "dev") =>
-            {
-                return None;
-            }
+            Err(_) if unit.profile.root == ProfileRoot::Release && !nightly => return None,
+            // A compiler cache keys on the arguments, so they have to be the
+            // same every time, however many units compile at once. When many
+            // do, more than one thread makes the build slower.
+            Err(_) if wrapped && !nightly => return None,
             Err(_) => FrontendThreads {
-                max: jobs.min(8),
-                // A compiler cache keys on the arguments, so they have to be
-                // the same every time.
-                shared_jobs: bcx.rustc().wrapper.is_none().then_some(jobs),
+                max: jobs.min(MAX_FRONTEND_THREADS),
+                shared_jobs: (!wrapped).then_some(jobs),
                 fixed: false,
             },
         };
@@ -1613,17 +1621,30 @@ impl FrontendThreads {
     /// Threads for a unit starting while `active` units compile, itself
     /// included. While enough units compile to keep the machine busy, more
     /// threads only cost CPU time; a crate others wait for, and the last ones
-    /// of a build, find few beside them and get up to `max`.
+    /// of a build, find few beside them and get up to `max`. One while other
+    /// Cargos build: the threads then take more memory and save no time.
     ///
     /// One for a unit `compiled_before`: with an incremental cache most of the
     /// front end is skipped, and the locks of a parallel one cost CPU time and
     /// memory without making an edit compile faster.
-    fn share(&self, active: usize, compiled_before: bool) -> usize {
+    fn share(
+        &self,
+        active: usize,
+        compiled_before: bool,
+        is_alone: impl FnOnce() -> bool,
+    ) -> usize {
         if compiled_before && !self.fixed {
             return 1;
         }
         match self.shared_jobs {
-            Some(jobs) => (jobs / active.max(1)).clamp(1, self.max),
+            Some(jobs) => {
+                let threads = (jobs / active.max(1)).clamp(1, self.max);
+                if threads > 1 && is_alone() {
+                    threads
+                } else {
+                    1
+                }
+            }
             None => self.max,
         }
     }
@@ -3176,15 +3197,18 @@ mod tests {
             shared_jobs: Some(24),
             fixed: false,
         };
-        let threads = [1, 3, 4, 6, 12, 24, 40].map(|active| shared.share(active, false));
+        let alone = || true;
+        let threads = [1, 3, 4, 6, 12, 24, 40].map(|active| shared.share(active, false, alone));
         assert_eq!(threads, [8, 8, 6, 4, 2, 1, 1]);
-        assert_eq!(shared.share(1, true), 1);
+        assert_eq!(shared.share(1, true, alone), 1);
+        // Another Cargo is building.
+        assert_eq!(shared.share(1, false, || false), 1);
 
         let fixed = FrontendThreads {
             max: 8,
             shared_jobs: None,
             fixed: true,
         };
-        assert_eq!(fixed.share(24, true), 8);
+        assert_eq!(fixed.share(24, true, || false), 8);
     }
 }

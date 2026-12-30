@@ -1162,6 +1162,51 @@ fn front_end_threads_can_be_chosen() {
     }
 }
 
+/// While another Cargo builds, more threads take memory and save no time.
+#[cargo_test]
+fn front_end_threads_only_without_other_cargos() {
+    let p = project().file("src/main.rs", "fn main() {}").build();
+    let dir = paths::cargo_home().join(".running-cargos");
+    fs::create_dir_all(&dir).unwrap();
+    let other = fs::File::create(dir.join("0")).unwrap();
+    other.lock().unwrap();
+    fork_cargo(&p, "build -v -j4")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]")
+        .with_stderr_does_not_contain("[..]-Zthreads[..]")
+        .run();
+    drop(other);
+    fork_cargo(&p, "check -v -j4")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=4[..]")
+        .run();
+}
+
+/// The arguments may not depend on what else compiles, as a compiler cache
+/// keys on them, and a fixed number above one slows a busy build down.
+#[cfg(unix)]
+#[cargo_test]
+fn front_end_threads_with_a_wrapper() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = project().file("src/main.rs", "fn main() {}").build();
+    let wrapper = paths::root().join("wrapper.sh");
+    fs::write(&wrapper, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut build = fork_cargo(&p, "build -v -j4");
+    build.env("RUSTC_WRAPPER", &wrapper);
+    if cargo_test_support::is_nightly() {
+        build.with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=4[..]");
+    } else {
+        build
+            .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]")
+            .with_stderr_does_not_contain("[..]-Zthreads[..]");
+    }
+    build.run();
+    fork_cargo(&p, "check -v -j4")
+        .env("RUSTC_WRAPPER", &wrapper)
+        .env("CARGO_RUSTC_THREADS", "3")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=3[..]")
+        .run();
+}
+
 fn manifest_depending_on_bar() -> String {
     format!(
         "{}\n[dependencies]\nbar = \"1.0\"\n",

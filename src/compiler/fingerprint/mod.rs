@@ -1744,9 +1744,8 @@ fn config_hash(build_runner: &BuildRunner<'_, '_>, unit: &Unit) -> CargoResult<u
 /// The hash of the source path in the fingerprint of `unit`
 /// ([`Fingerprint::path`]).
 fn src_path_hash(build_runner: &BuildRunner<'_, '_>, unit: &Unit, build_root: &Path) -> u64 {
-    // Note that .0 is hashed here, not .1 which is the cwd. That doesn't
-    // actually affect the output artifact so there's no need to hash it.
-    let src_path = path_args(build_runner.bcx.ws, unit).0;
+    // Hash the source path as it appears in the artifact, omitting the cwd.
+    let (src_path, cwd) = path_args(build_runner.bcx.ws, unit);
 
     // Some CI has random CI path for different runs.
     // By tracking remapped paths, we avoid rebuilds when `CARGO_HOME` moves.
@@ -1762,6 +1761,12 @@ fn src_path_hash(build_runner: &BuildRunner<'_, '_>, unit: &Unit, build_root: &P
             super::trim_paths::remap_path(build_runner, unit, &src_path, build_root)
     {
         remapped
+    } else if let Some(shared) = &build_runner.shared_units
+        && shared.repo_root(unit).is_some()
+        && let Ok(relative) = src_path.strip_prefix(cwd)
+    {
+        // rustc runs in the package with `-Zremap-cwd-prefix=.`.
+        Path::new(".").join(relative)
     } else {
         src_path
     };

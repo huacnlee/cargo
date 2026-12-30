@@ -19,7 +19,8 @@
 //!   unit in `<unit>/.cargo-checkout`. It marks the unit `unverified` if one
 //!   of the files it is keyed by changed after they were hashed, or `bound`
 //!   if the crate read an environment variable that names a path in the
-//!   checkout, like `CARGO_MANIFEST_DIR`.
+//!   checkout, like `CARGO_MANIFEST_DIR`, or a repository-relative dependency
+//!   read a source file outside its content hash.
 //! * When checking freshness, the files a unit is keyed by need no mtime
 //!   check: the hash already proves they are the ones it was built from. So
 //!   a second worktree, or switching back to a branch, reuses the unit. Files
@@ -451,6 +452,7 @@ pub struct SharedUnits {
     variants_dir: PathBuf,
     env_config: Arc<HashMap<String, OsString>>,
     targets: HashMap<(PackageId, Target), UnitContent>,
+    repo_relative: HashSet<Unit>,
     /// Locks on the build script runs this Cargo claimed, see [`Self::claim`].
     claims: Mutex<HashMap<PathBuf, fs::File>>,
 }
@@ -467,16 +469,23 @@ impl SharedUnits {
             return Ok(None);
         };
         let checkout = checkout_key(root);
-        let roots = Arc::from([checkout_root(bcx.ws.root()), checkout_root(root)]);
+        let roots = [checkout_root(bcx.ws.root()), checkout_root(root)];
         let variants_dir = bcx.ws.build_dir().into_path_unlocked().join(VARIANTS_DIR);
 
         // The hash of each file of each eligible package.
         let mut packages: HashMap<PackageId, (FileTime, Vec<(PathBuf, u64)>)> = HashMap::default();
         let mut targets = HashMap::default();
+        let mut repo_relative = HashSet::default();
         for unit in bcx.unit_graph.keys() {
+            if !unit.is_local() {
+                continue;
+            }
+            if can_share_outside_workspace(bcx, unit, &roots) {
+                repo_relative.insert(unit.clone());
+            }
             let id = unit.pkg.package_id();
             let key = (id, unit.target.clone());
-            if unit.is_std || !id.source_id().is_path() || targets.contains_key(&key) {
+            if targets.contains_key(&key) {
                 continue;
             }
             let (hashed_at, files) = match packages.entry(id) {
@@ -506,12 +515,19 @@ impl SharedUnits {
         debug!("keying {} path targets by content", targets.len());
         Ok(Some(SharedUnits {
             checkout,
-            roots,
+            roots: Arc::from(roots),
             variants_dir,
             env_config: Arc::clone(gctx.env_config()?),
             targets,
+            repo_relative,
             claims: Mutex::new(HashMap::default()),
         }))
+    }
+
+    /// Base for hashing a path dependency outside the workspace but in its checkout.
+    pub fn repo_root(&self, unit: &Unit) -> Option<&Path> {
+        (self.repo_relative.contains(unit) && self.content(unit).is_some())
+            .then(|| self.roots[0].as_path())
     }
 
     /// Identifies this checkout.
@@ -730,6 +746,7 @@ impl SharedUnits {
             marker: unit_dir.join(MARKER),
             variant: self.variant_path(id),
             checkout: self.checkout.clone(),
+            repo_relative: self.repo_relative.contains(unit),
             files: Arc::clone(&content.files),
             hashed_at: content.hashed_at,
         })
@@ -763,6 +780,49 @@ fn checkout_root(ws_root: &Path) -> PathBuf {
         .find(|dir| dir.join(".git").exists())
         .unwrap_or(ws_root)
         .to_path_buf()
+}
+
+/// Only shorten paths in the same Git worktree. A nested repository, or
+/// a symlink out of the checkout, can name unrelated sources at the same path.
+fn can_share_outside_workspace(
+    bcx: &BuildContext<'_, '_>,
+    unit: &Unit,
+    [repo, canonical]: &[PathBuf; 2],
+) -> bool {
+    let pkg = unit.pkg.root();
+    if pkg.starts_with(bcx.ws.root())
+        || !pkg.starts_with(repo)
+        || bcx.gctx.cli_unstable().root_dir.is_some()
+    {
+        return false;
+    }
+    let Some(src) = unit.target.src_path().path() else {
+        return false;
+    };
+    if !src.starts_with(pkg)
+        || src.starts_with(bcx.ws.root())
+        || checkout_root(src.parent().unwrap()) != *repo
+    {
+        return false;
+    }
+    // Limiting remapping to e.g. debuginfo leaves file!() absolute.
+    let flags = unit
+        .rustflags
+        .iter()
+        .chain(bcx.extra_args_for(unit).into_iter().flatten());
+    if flags
+        .map(String::as_str)
+        .chain(unit.profile.rustflags.iter().map(|f| f.as_str()))
+        .any(|arg| arg.starts_with("--remap-path-scope"))
+    {
+        return false;
+    }
+    [unit.pkg.manifest_path(), src].into_iter().all(|path| {
+        let relative = path
+            .strip_prefix(repo)
+            .expect("package is under the repository root");
+        fs::canonicalize(path).is_ok_and(|real| real == canonical.join(relative))
+    })
 }
 
 /// Hashes the files of a path package.
@@ -869,6 +929,7 @@ pub struct Record {
     marker: PathBuf,
     variant: PathBuf,
     checkout: String,
+    repo_relative: bool,
     files: Arc<HashSet<PathBuf>>,
     hashed_at: FileTime,
 }
@@ -915,8 +976,12 @@ impl Record {
         else {
             return Ok(Some(UNVERIFIED));
         };
+        let mut bound = false;
         for file in info.files.keys() {
             if !self.files.contains(file) {
+                // An absolute dep-info entry can still point at the first
+                // checkout. Its mtime tells us nothing about the next one.
+                bound |= self.repo_relative && !file.starts_with(build_root);
                 continue;
             }
             match paths::mtime(file) {
@@ -926,6 +991,9 @@ impl Record {
                     return Ok(Some(UNVERIFIED));
                 }
             }
+        }
+        if bound {
+            return Ok(Some(BOUND));
         }
         // Cargo's own dep-info drops the variables it set itself.
         let rustc_info = fingerprint::parse_rustc_dep_info(rustc_dep_info)?;

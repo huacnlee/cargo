@@ -159,6 +159,23 @@ directories (2.3 GB and 0.4 GB) plus the shared dependencies (2.2 GB).
   `--target-dir`, `CARGO_TARGET_DIR`, `build.target-dir` and `build.build-dir`
   are ignored with a warning, so no flag, env var or tool can scatter build
   output elsewhere.
+- **Projects on another Windows drive.** Hard links do not work across
+  volumes, so when `.cargo` is on C: and your projects are on D:, the outputs
+  in `./target` are second copies and builds take longer. To keep the cache
+  next to the projects, make `targets` a directory junction. This needs no
+  administrator rights. With no build running, in Command Prompt:
+
+  ```bat
+  rmdir /s /q "%USERPROFILE%\.cargo\targets"
+  mkdir D:\cargo-targets
+  mklink /J "%USERPROFILE%\.cargo\targets" D:\cargo-targets
+  ```
+
+  The first command deletes the existing cache, which the next builds fill
+  again. If you set `CARGO_HOME`, use the `targets` directory in it instead.
+  Cleaning and `cargo clean` keep the junction. Do not delete
+  `D:\cargo-targets` itself, or builds fail until you create it again. There is
+  one cache for all projects, so those on the other drives still get copies.
 - **Dependencies are shared by every project.** Registry and git dependencies
   build once in `~/.cargo/targets/shared-deps/` and are reused by any project
   that needs the same version, features and profile, the way Go's build cache

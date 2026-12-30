@@ -157,7 +157,13 @@ fn gc_collects_orphan_outputs_and_keeps_live_build() {
         .env("CARGO_BUILD_GC_FREQUENCY", "always")
         .run();
     assert!(!stale_bin.exists(), "orphan binary was not removed by GC");
+    #[cfg(all(target_os = "windows", target_env = "msvc"))]
     assert!(!stale_pdb.exists(), "orphan pdb was not removed by GC");
+    #[cfg(not(all(target_os = "windows", target_env = "msvc")))]
+    assert!(
+        stale_pdb.exists(),
+        "unrelated pdb should not be removed on non-msvc targets"
+    );
     assert!(!stale_dep.exists(), "orphan dep-info was not removed by GC");
     assert!(bin.is_file(), "live output was removed by build GC");
     if had_pdb {

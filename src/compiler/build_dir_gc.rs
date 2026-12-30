@@ -321,9 +321,11 @@ fn run_inner(build_runner: &BuildRunner<'_, '_>, build_start: SystemTime) -> Car
         if dir == root {
             collect_variants(&root, settings.shared_max_unused)?;
             let target_dir = ws.target_dir().into_path_unlocked();
+            let host_triple = build_runner.bcx.host_triple();
             collect_orphan_outputs(
                 &target_dir,
                 &root,
+                host_triple.as_str(),
                 &live_outputs,
                 settings.max_unused,
                 &mut removed,
@@ -999,14 +1001,24 @@ fn parse_dep_info_target_name(dep_info_path: &Path) -> Option<String> {
 }
 
 #[cfg(any(unix, windows))]
-fn expected_output_names_for_dep_info(target_name: &str) -> Vec<String> {
+fn target_uses_pdb(triple: &str) -> bool {
+    triple.ends_with("-msvc") || triple.ends_with("-uefi")
+}
+
+#[cfg(any(unix, windows))]
+fn expected_output_names_for_dep_info(target_name: &str, allow_pdb: bool) -> Vec<String> {
     let mut names = vec![target_name.to_string(), format!("{target_name}.dwp")];
     let target_path = Path::new(target_name);
     let target_stem = target_path.file_stem().and_then(|s| s.to_str());
-    if let Some(stem) = target_stem {
-        names.push(format!("{}.pdb", stem.replace('-', "_")));
-    }
     if let Some(ext) = target_path.extension().and_then(|s| s.to_str()) {
+        if allow_pdb
+            && (ext.eq_ignore_ascii_case("exe")
+                || ext.eq_ignore_ascii_case("dll")
+                || ext.eq_ignore_ascii_case("efi"))
+            && let Some(stem) = target_stem
+        {
+            names.push(format!("{}.pdb", stem.replace('-', "_")));
+        }
         if ext.eq_ignore_ascii_case("dll") {
             names.push(format!("{target_name}.lib"));
             names.push(format!("{target_name}.exp"));
@@ -1041,6 +1053,7 @@ fn expected_output_names_for_dep_info(target_name: &str) -> Vec<String> {
 fn collect_orphan_outputs(
     target_dir: &Path,
     build_dir: &Path,
+    host_triple: &str,
     live_outputs: &HashSet<PathBuf>,
     max_unused: Duration,
     removed: &mut Removed,
@@ -1050,6 +1063,7 @@ fn collect_orphan_outputs(
         collect_orphan_outputs_with(
             target_dir,
             build_dir,
+            host_triple,
             live_outputs,
             max_unused,
             removed,
@@ -1058,7 +1072,14 @@ fn collect_orphan_outputs(
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (target_dir, build_dir, live_outputs, max_unused, removed);
+        let _ = (
+            target_dir,
+            build_dir,
+            host_triple,
+            live_outputs,
+            max_unused,
+            removed,
+        );
         Ok(())
     }
 }
@@ -1067,6 +1088,7 @@ fn collect_orphan_outputs(
 fn collect_orphan_outputs_with(
     target_dir: &Path,
     build_dir: &Path,
+    host_triple: &str,
     live_outputs: &HashSet<PathBuf>,
     max_unused: Duration,
     removed: &mut Removed,
@@ -1076,7 +1098,7 @@ fn collect_orphan_outputs_with(
 
     use cargo_util::collections::HashMap;
 
-    if !is_same_volume(target_dir, build_dir) {
+    if !is_real_dir(target_dir) || !is_same_volume(target_dir, build_dir) {
         return Ok(());
     }
 
@@ -1090,16 +1112,21 @@ fn collect_orphan_outputs_with(
             continue;
         }
         if dir.join(".cargo-lock").is_file() {
-            profiles.push(dir);
+            profiles.push((dir, target_uses_pdb(host_triple)));
         } else {
+            let allow_pdb = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(target_uses_pdb);
             profiles.extend(
                 read_dirs(&dir)?
                     .into_iter()
-                    .filter(|d| is_real_dir(d) && d.join(".cargo-lock").is_file()),
+                    .filter(|d| is_real_dir(d) && d.join(".cargo-lock").is_file())
+                    .map(|d| (d, allow_pdb)),
             );
         }
     }
-    for profile in profiles {
+    for (profile, allow_pdb) in profiles {
         let profile_build_dir = profile
             .strip_prefix(target_dir)
             .ok()
@@ -1139,7 +1166,7 @@ fn collect_orphan_outputs_with(
                 let Some(target_name) = parse_dep_info_target_name(path) else {
                     continue;
                 };
-                for output_name in expected_output_names_for_dep_info(&target_name) {
+                for output_name in expected_output_names_for_dep_info(&target_name, allow_pdb) {
                     let key = exact_dep_info_key(OsStr::new(&output_name));
                     let owners = expected_outputs.entry(key).or_default();
                     if !owners.contains(path) {
@@ -2583,6 +2610,7 @@ mod tests {
         collect_orphan_outputs(
             &tmp.join("target"),
             &build_dir,
+            "x86_64-unknown-linux-gnu",
             &HashSet::default(),
             day,
             &mut removed,
@@ -2629,6 +2657,7 @@ mod tests {
         collect_orphan_outputs(
             &tmp.join("target"),
             &build_dir,
+            "x86_64-pc-windows-msvc",
             &HashSet::default(),
             day,
             &mut removed,
@@ -2670,6 +2699,7 @@ mod tests {
         collect_orphan_outputs(
             &tmp.join("target"),
             &build_dir,
+            "x86_64-pc-windows-msvc",
             &HashSet::default(),
             day,
             &mut removed,
@@ -2717,6 +2747,7 @@ mod tests {
         collect_orphan_outputs(
             &tmp.join("target"),
             &build_dir,
+            "x86_64-pc-windows-msvc",
             &HashSet::default(),
             day,
             &mut removed,
@@ -2754,6 +2785,7 @@ mod tests {
         collect_orphan_outputs(
             &tmp.join("target"),
             &build_dir,
+            "x86_64-unknown-linux-gnu",
             &HashSet::default(),
             day,
             &mut removed,
@@ -2805,6 +2837,7 @@ mod tests {
         collect_orphan_outputs(
             &tmp.join("target"),
             &build_dir,
+            "x86_64-pc-windows-msvc",
             &HashSet::default(),
             day,
             &mut removed,
@@ -2849,6 +2882,7 @@ mod tests {
         collect_orphan_outputs(
             &tmp.join("target"),
             &build_dir,
+            "x86_64-pc-windows-msvc",
             &HashSet::default(),
             day,
             &mut removed,
@@ -2896,6 +2930,7 @@ mod tests {
         collect_orphan_outputs(
             &tmp.join("target"),
             &build_dir,
+            "x86_64-pc-windows-msvc",
             &HashSet::default(),
             day,
             &mut removed,
@@ -2958,6 +2993,7 @@ mod tests {
         collect_orphan_outputs(
             &tmp.join("target"),
             &build_dir,
+            "x86_64-pc-windows-msvc",
             &live_outputs,
             day,
             &mut removed,
@@ -3006,6 +3042,7 @@ mod tests {
         collect_orphan_outputs_with(
             &tmp.join("target"),
             &build_dir,
+            "x86_64-pc-windows-msvc",
             &HashSet::default(),
             day,
             &mut removed,
@@ -3059,6 +3096,7 @@ mod tests {
         collect_orphan_outputs(
             &tmp.join("target"),
             &build_dir,
+            "x86_64-pc-windows-msvc",
             &HashSet::default(),
             day,
             &mut removed,
@@ -3125,6 +3163,7 @@ mod tests {
         collect_orphan_outputs(
             &tmp.join("target"),
             &build_dir,
+            "x86_64-pc-windows-msvc",
             &HashSet::default(),
             day,
             &mut removed,
@@ -3174,6 +3213,7 @@ mod tests {
         collect_orphan_outputs_with(
             &target_dir,
             &build_dir,
+            "x86_64-pc-windows-msvc",
             &HashSet::default(),
             day,
             &mut removed,
@@ -3203,6 +3243,7 @@ mod tests {
         collect_orphan_outputs_with(
             &target_dir,
             &build_dir,
+            "x86_64-pc-windows-msvc",
             &HashSet::default(),
             day,
             &mut removed2,
@@ -3278,6 +3319,7 @@ mod tests {
         collect_orphan_outputs(
             &tmp.join("target"),
             &build_dir,
+            "x86_64-pc-windows-msvc",
             &HashSet::default(),
             day,
             &mut removed,
@@ -3334,6 +3376,7 @@ mod tests {
         collect_orphan_outputs(
             &tmp.join("target"),
             &build_dir,
+            "x86_64-pc-windows-msvc",
             &HashSet::default(),
             day,
             &mut removed,
@@ -3347,6 +3390,137 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&tmp);
         assert_eq!(result, (true, true, true, 0));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn orphan_outputs_keeps_user_pdb_on_non_msvc_targets() {
+        let day = Duration::from_secs(24 * 3600);
+        for (idx, (host_triple, bin_name)) in [
+            ("x86_64-unknown-linux-gnu", "foo"),
+            ("x86_64-pc-windows-gnu", "foo.exe"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tmp = std::env::temp_dir().join(format!(
+                "build-dir-gc-orphans-non-msvc-pdb-{idx}-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&tmp);
+            let target_dir = tmp.join("target");
+            let profile = target_dir.join("debug");
+            let cross_msvc = target_dir.join("x86_64-pc-windows-msvc/debug");
+            let build_dir = tmp.join("build-dir");
+            fs::create_dir_all(&profile).unwrap();
+            fs::create_dir_all(&cross_msvc).unwrap();
+            fs::create_dir_all(&build_dir).unwrap();
+            fs::write(profile.join(".cargo-lock"), "").unwrap();
+            fs::write(cross_msvc.join(".cargo-lock"), "").unwrap();
+
+            let bin = profile.join(bin_name);
+            let dep = profile.join("foo.d");
+            let user_pdb = profile.join("foo.pdb");
+            fs::write(&bin, "bin").unwrap();
+            write_dep_info(&dep, &bin);
+            fs::write(&user_pdb, "user pdb").unwrap();
+
+            // Cross-compiled MSVC target under a non-MSVC host still cleans `.pdb`.
+            let cross_exe = cross_msvc.join("bar.exe");
+            let cross_pdb = cross_msvc.join("bar.pdb");
+            let cross_dep = cross_msvc.join("bar.d");
+            fs::write(&cross_exe, "bin").unwrap();
+            fs::write(&cross_pdb, "pdb").unwrap();
+            write_dep_info(&cross_dep, &cross_exe);
+
+            for p in [&bin, &dep, &user_pdb, &cross_exe, &cross_pdb, &cross_dep] {
+                filetime::set_file_mtime(p, days_ago(3)).unwrap();
+            }
+
+            let mut removed = Removed::default();
+            collect_orphan_outputs(
+                &target_dir,
+                &build_dir,
+                host_triple,
+                &HashSet::default(),
+                day,
+                &mut removed,
+            )
+            .unwrap();
+            let result = (
+                bin.exists(),
+                dep.exists(),
+                user_pdb.exists(),
+                cross_exe.exists(),
+                cross_pdb.exists(),
+                cross_dep.exists(),
+                removed.count,
+            );
+            let _ = fs::remove_dir_all(&tmp);
+            assert_eq!(result, (false, false, true, false, false, false, 3));
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn orphan_outputs_skips_symlinked_or_junctioned_target_root() {
+        let tmp = std::env::temp_dir().join(format!(
+            "build-dir-gc-orphans-linked-target-root-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let outside = tmp.join("outside");
+        let outside_debug = outside.join("debug");
+        let build_dir = tmp.join("build-dir");
+        fs::create_dir_all(&outside_debug).unwrap();
+        fs::create_dir_all(&build_dir).unwrap();
+        fs::write(outside_debug.join(".cargo-lock"), "").unwrap();
+
+        let report_exe = outside_debug.join("report.exe");
+        let report_dep = outside_debug.join("report.d");
+        fs::write(&report_exe, "important").unwrap();
+        write_dep_info(&report_dep, &report_exe);
+        for p in [&report_exe, &report_dep] {
+            filetime::set_file_mtime(p, days_ago(3)).unwrap();
+        }
+
+        let target_link = tmp.join("target");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &target_link).unwrap();
+        #[cfg(windows)]
+        {
+            let output = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&target_link)
+                .arg(&outside)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "mklink /J failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        let mut removed = Removed::default();
+        let day = Duration::from_secs(24 * 3600);
+        collect_orphan_outputs(
+            &target_link,
+            &build_dir,
+            "x86_64-pc-windows-msvc",
+            &HashSet::default(),
+            day,
+            &mut removed,
+        )
+        .unwrap();
+        let result = (report_exe.exists(), report_dep.exists(), removed.count);
+        #[cfg(windows)]
+        let _ = fs::remove_dir(&target_link);
+        #[cfg(unix)]
+        let _ = fs::remove_file(&target_link);
+        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(result, (true, true, 0));
     }
 
     #[cfg(any(unix, windows))]

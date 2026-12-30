@@ -227,7 +227,8 @@ directories (2.3 GB and 0.4 GB) plus the shared dependencies (2.2 GB).
   the incremental cache and gains nothing from more. So does a release build on
   stable, because the flag is still unstable there, and a build on stable with
   a `RUSTC_WRAPPER`, whose compiler cache needs the same arguments every time.
-  On nightly a wrapper gets the same number every time, up to 4.
+  On nightly, with a wrapper, crates without an incremental cache always get
+  the same number, up to 4.
   The idea is from [whizzler](https://github.com/WhizzleWhizzle/whizzler). On
   stable both flags go through `RUSTC_BOOTSTRAP=1` with no `#![feature]`
   allowed; if you set `RUSTC_BOOTSTRAP` yourself, neither is used.

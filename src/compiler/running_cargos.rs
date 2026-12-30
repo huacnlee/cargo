@@ -91,7 +91,21 @@ impl RunningCargo {
 
 #[cfg(all(test, not(target_os = "solaris")))]
 mod tests {
+    use std::time::Duration;
+
     use super::{RunningCargo, SLOTS};
+
+    /// Another test that is starting a process holds a copy of a dropped lock
+    /// for a moment.
+    fn gets_alone(cargo: &RunningCargo) -> bool {
+        (0..500).any(|_| {
+            let alone = cargo.is_alone();
+            if !alone {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            alone
+        })
+    }
 
     #[test]
     fn cargos_see_each_other() {
@@ -104,7 +118,7 @@ mod tests {
         assert!(!a.is_alone());
         assert!(!b.is_alone());
         drop(a);
-        assert!(b.is_alone());
+        assert!(gets_alone(&b));
 
         // One that found no slot takes the first that gets free.
         let mut others = (1..SLOTS).map(|_| cargo()).collect::<Vec<_>>();
@@ -112,7 +126,7 @@ mod tests {
         assert!(!late.is_alone());
         others.clear();
         drop(b);
-        assert!(late.is_alone());
+        assert!(gets_alone(&late));
         let _c = cargo();
         assert!(!late.is_alone());
     }

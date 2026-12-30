@@ -1070,6 +1070,230 @@ fn stable_crates_cannot_use_features() {
         .run();
 }
 
+/// Stable and nightly alike, for dependencies too.
+#[cargo_test]
+fn front_end_threads_follow_the_jobs() {
+    Package::new("bar", "1.0.0")
+        .file("src/lib.rs", "pub fn bar() {}")
+        .publish();
+    let p = project()
+        .file("Cargo.toml", &manifest_depending_on_bar())
+        .file("src/main.rs", "fn main() { bar::bar(); }")
+        .build();
+
+    // One crate compiles at a time here, so each gets all the jobs.
+    fork_cargo(&p, "build -v -j4")
+        .env("CARGO_INCREMENTAL", "1")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name bar [..]-Zthreads=4[..]")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=4[..]")
+        .run();
+
+    // The first check has no incremental cache yet, unlike an edit.
+    fork_cargo(&p, "check -v -j4")
+        .env("CARGO_INCREMENTAL", "1")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=4[..]")
+        .run();
+    p.change_file("src/main.rs", "fn main() { bar::bar(); bar::bar(); }");
+    fork_cargo(&p, "check -v -j4")
+        .env("CARGO_INCREMENTAL", "1")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]")
+        .with_stderr_does_not_contain("[..]-Zthreads[..]")
+        .run();
+    fork_cargo(&p, "build -v -j4")
+        .env("CARGO_INCREMENTAL", "1")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]")
+        .with_stderr_does_not_contain("[..]-Zthreads[..]")
+        .run();
+
+    // Nor is there one after a first compile that failed.
+    p.change_file("src/main.rs", "fn main() { bar::bar() + 1; }");
+    fork_cargo(&p, "test --no-run -v -j4")
+        .env("CARGO_INCREMENTAL", "1")
+        .with_status(101)
+        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=4[..]")
+        .run();
+    p.change_file("src/main.rs", "fn main() { bar::bar(); }");
+    fork_cargo(&p, "test --no-run -v -j4")
+        .env("CARGO_INCREMENTAL", "1")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=4[..]")
+        .run();
+
+    // Other flags of the user do not turn it off.
+    fork_cargo(&p, "rustc --profile test -v -j4 -- -Cdebuginfo=0")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=4[..]")
+        .run();
+
+    // What a stable release ships does not depend on an unstable part of rustc.
+    let mut release = fork_cargo(&p, "build --release -v -j4");
+    if cargo_test_support::is_nightly() {
+        release.with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=4[..]");
+    } else {
+        release
+            .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]")
+            .with_stderr_does_not_contain("[..]-Zthreads[..]");
+    }
+    release.run();
+    fork_cargo(&p, "bench --no-run -v -j4")
+        .env("CARGO_RUSTC_THREADS", "3")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=3[..]")
+        .run();
+}
+
+#[cargo_test]
+fn front_end_threads_can_be_chosen() {
+    let p = project().file("src/main.rs", "fn main() {}").build();
+    fork_cargo(&p, "build -v -j1")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]")
+        .with_stderr_does_not_contain("[..]-Zthreads[..]")
+        .run();
+    fork_cargo(&p, "check -v -j4")
+        .env("CARGO_RUSTC_THREADS", "1")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]")
+        .with_stderr_does_not_contain("[..]-Zthreads[..]")
+        .run();
+    // For edits too.
+    for code in ["fn main() { let _a = 1; }", "fn main() { let _a = 2; }"] {
+        p.change_file("src/main.rs", code);
+        fork_cargo(&p, "check -v -j4")
+            .env("CARGO_RUSTC_THREADS", "3")
+            .env("CARGO_INCREMENTAL", "1")
+            .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=3[..]")
+            .run();
+    }
+}
+
+/// While another Cargo builds, more threads take memory and save no time.
+#[cargo_test]
+fn front_end_threads_only_without_other_cargos() {
+    let p = project().file("src/main.rs", "fn main() {}").build();
+    let dir = paths::cargo_home().join(".running-cargos");
+    fs::create_dir_all(&dir).unwrap();
+    let other = fs::File::create(dir.join("0")).unwrap();
+    other.lock().unwrap();
+    fork_cargo(&p, "build -v -j4")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]")
+        .with_stderr_does_not_contain("[..]-Zthreads[..]")
+        .run();
+    drop(other);
+    fork_cargo(&p, "check -v -j4")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=4[..]")
+        .run();
+}
+
+/// The arguments may not depend on what else compiles, as a compiler cache
+/// keys on them, and a fixed number above one slows a busy build down.
+#[cfg(unix)]
+#[cargo_test]
+fn front_end_threads_with_a_wrapper() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = project().file("src/main.rs", "fn main() {}").build();
+    let wrapper = paths::root().join("wrapper.sh");
+    fs::write(&wrapper, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut build = fork_cargo(&p, "build -v -j4");
+    build.env("RUSTC_WRAPPER", &wrapper);
+    if cargo_test_support::is_nightly() {
+        build.with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=4[..]");
+    } else {
+        build
+            .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]")
+            .with_stderr_does_not_contain("[..]-Zthreads[..]");
+    }
+    build.run();
+    fork_cargo(&p, "check -v -j4")
+        .env("RUSTC_WRAPPER", &wrapper)
+        .env("CARGO_RUSTC_THREADS", "3")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name foo [..]-Zthreads=3[..]")
+        .run();
+}
+
+fn manifest_depending_on_bar() -> String {
+    format!(
+        "{}\n[dependencies]\nbar = \"1.0\"\n",
+        basic_manifest("foo", "0.1.0")
+    )
+}
+
+/// An rlib does not repeat its `.rmeta`, and rustc, rustdoc and the linker
+/// find the metadata in it.
+#[cargo_test]
+fn rlibs_do_not_carry_metadata() {
+    Package::new("bar", "1.0.0")
+        .file("src/lib.rs", "pub fn bar<T>(t: T) -> T { t }")
+        .publish();
+    let p = project()
+        .file("Cargo.toml", &manifest_depending_on_bar())
+        .file(
+            "src/lib.rs",
+            r#"
+            /// ```
+            /// assert_eq!(foo::foo(), 1);
+            /// ```
+            pub fn foo() -> u8 { bar::bar(1) }
+
+            #[test]
+            fn test() { assert_eq!(foo(), 1); }
+            "#,
+        )
+        .file("src/main.rs", "fn main() { println!(\"{}\", foo::foo()); }")
+        .build();
+
+    fork_cargo(&p, "run -v")
+        .with_stderr_contains("[RUNNING] `[..]--crate-name bar [..]embed-metadata=no[..]")
+        .with_stdout_data(str![[r#"
+1
+
+"#]])
+        .run();
+    fork_cargo(&p, "test")
+        .with_stdout_contains("test test ... ok")
+        .with_stdout_contains("test src/lib.rs - foo (line [..]) ... ok")
+        .run();
+    fork_cargo(&p, "doc").run();
+}
+
+/// `cargo fix` compiles workspace members without `RUSTC_BOOTSTRAP`, so a
+/// stable rustc must not get a `-Z` flag for them either.
+#[cargo_test]
+fn fix_builds_members_other_members_run() {
+    let p = project()
+        .file(
+            "Cargo.toml",
+            &format!(
+                "{}\n[build-dependencies]\nbar = {{ path = \"bar\" }}\n[workspace]\nmembers = [\"bar\"]\n",
+                basic_manifest("foo", "0.1.0")
+            ),
+        )
+        .file("build.rs", "fn main() { bar::bar(); }")
+        .file("src/main.rs", "fn main() {}")
+        .file("bar/Cargo.toml", &basic_manifest("bar", "0.1.0"))
+        .file("bar/src/lib.rs", "pub fn bar() {}")
+        .build();
+    fork_cargo(&p, "fix --workspace --allow-no-vcs")
+        .env("CARGO_SHARE_WORKSPACE_UNITS", "0")
+        .run();
+}
+
+/// Who sets `RUSTC_BOOTSTRAP` has dependencies that need their features.
+#[cargo_test]
+fn dependencies_keep_the_features_of_rustc_bootstrap() {
+    if cargo_test_support::is_nightly() {
+        return;
+    }
+    Package::new("bar", "1.0.0")
+        .file("src/lib.rs", "#![feature(rustc_attrs)] pub fn bar() {}")
+        .publish();
+    let p = project()
+        .file("Cargo.toml", &manifest_depending_on_bar())
+        .file("src/main.rs", "fn main() { bar::bar(); }")
+        .build();
+    fork_cargo(&p, "build").env("RUSTC_BOOTSTRAP", "1").run();
+    fork_cargo(&p, "build")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] could not compile `bar`[..]")
+        .run();
+}
+
 #[cargo_test]
 fn crates_reading_their_path_are_not_shared() {
     let (p, wt) = repo_with_worktree(

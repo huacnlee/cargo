@@ -19,6 +19,7 @@ use super::fingerprint::{Checksum, Fingerprint};
 use super::job_queue::JobQueue;
 use super::layout::{self, Layout};
 use super::lto::Lto;
+use super::running_cargos::RunningCargo;
 use super::unit_graph::UnitDep;
 use super::unused_deps::UnusedDepState;
 use super::{BuildContext, Compilation, CompileKind, CompileMode, Executor, FileFlavor};
@@ -70,6 +71,8 @@ pub struct BuildRunner<'a, 'gctx> {
     pub build_scripts: HashMap<Unit, Arc<BuildScripts>>,
     /// Job server client to manage concurrency with other processes.
     pub jobserver: Client,
+    /// Shows other Cargos that this one builds. `None` until it does.
+    pub(super) running_cargo: Option<Arc<RunningCargo>>,
     /// "Primary" packages are the ones the user selected on the command-line
     /// with `-p` flags. If no flags are specified, then it is the defaults
     /// based on the current directory and the default workspace members.
@@ -146,6 +149,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
             compiled: HashSet::default(),
             build_scripts: HashMap::default(),
             jobserver,
+            running_cargo: None,
             primary_packages: HashSet::default(),
             files: None,
             rmeta_required: HashSet::default(),
@@ -214,6 +218,9 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
         let mut queue = JobQueue::new(self.bcx);
         self.lto = super::lto::generate(self.bcx)?;
         self.prepare_units()?;
+        // After the wait for the lock of the checkout: until then this Cargo
+        // compiles nothing, and should not count.
+        self.running_cargo = Some(Arc::new(RunningCargo::new(self.bcx.gctx)));
         self.prepare()?;
         custom_build::build_map(&mut self)?;
         self.check_collisions()?;
@@ -243,6 +250,7 @@ impl<'a, 'gctx> BuildRunner<'a, 'gctx> {
 
         // Now that we've figured out everything that we're going to do, do it!
         queue.execute(&mut self)?;
+        self.running_cargo = None;
 
         super::build_dir_gc::run(&self, build_start);
 

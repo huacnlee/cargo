@@ -23,7 +23,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, bail};
 use cargo::GlobalContext;
-use cargo::util::CargoResult;
+use cargo::util::{CargoResult, FileLock, Filesystem};
 
 const REPO: &str = "https://github.com/huacnlee/cargo";
 const SITE: &str = "https://huacnlee.github.io/cargo";
@@ -31,8 +31,39 @@ const SITE: &str = "https://huacnlee.github.io/cargo";
 const CHILD_ENV: &str = "__CARGO_FORK_SELF_UPDATE";
 const STAMP_FILE: &str = ".fork-update";
 const LOG_FILE: &str = ".fork-update.log";
+const LOCK_FILE: &str = ".cargo-update.lock";
+const STAGED_PREFIX: &str = ".cargo-staged-";
 const INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const RELEASE: Option<&str> = option_env!("CARGO_FORK_RELEASE");
+
+/// Cross-process mutual exclusion for `update()` in one `CARGO_HOME`.
+fn acquire_update_lock(home: &Path) -> CargoResult<Option<FileLock>> {
+    Filesystem::new(home.to_path_buf()).try_open_rw_exclusive_create(LOCK_FILE)
+}
+
+/// Removes a staged binary on drop unless it has been renamed into place.
+struct StagedFile {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StagedFile {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
 
 /// Runs the update when this process is the detached child. Returns whether
 /// it was, in which case the caller exits.
@@ -41,12 +72,32 @@ pub fn run_if_child() -> bool {
     let Some(home) = env::var_os(CHILD_ENV).map(PathBuf::from) else {
         return false;
     };
-    let message = match update(&home) {
-        Ok(outcome) => outcome.to_string(),
-        Err(e) => format!("failed: {e:#}"),
-    };
-    write_log(&home, &message);
+    record_child_outcome(&home, update(&home));
     true
+}
+
+fn record_child_outcome(home: &Path, result: CargoResult<Outcome>) {
+    match result {
+        Ok(Outcome::AlreadyRunning) => {}
+        Ok(outcome) => write_log(home, &outcome.to_string()),
+        Err(e) => write_log(home, &format!("failed: {e:#}")),
+    }
+}
+
+fn record_foreground_outcome(home: &Path, result: CargoResult<Outcome>) -> CargoResult<Outcome> {
+    match result {
+        Ok(Outcome::AlreadyRunning) => Ok(Outcome::AlreadyRunning),
+        Ok(outcome) => {
+            write_log(home, &outcome.to_string());
+            // Counts as today's check.
+            let _ = fs::write(home.join(STAMP_FILE), "");
+            Ok(outcome)
+        }
+        Err(e) => {
+            write_log(home, &format!("failed: {e:#}"));
+            Err(e)
+        }
+    }
 }
 
 /// `cargo self-update`: updates now, in the foreground.
@@ -73,17 +124,11 @@ pub fn run_now(gctx: &GlobalContext) -> CargoResult<()> {
     }
     gctx.shell()
         .status("Checking", "the latest release of huacnlee/cargo")?;
-    let outcome = match update(&home) {
-        Ok(outcome) => outcome,
-        Err(e) => {
-            write_log(&home, &format!("failed: {e:#}"));
-            return Err(e);
-        }
-    };
-    write_log(&home, &outcome.to_string());
-    // Counts as today's check.
-    let _ = fs::write(home.join(STAMP_FILE), "");
+    let outcome = record_foreground_outcome(&home, update(&home))?;
     match outcome {
+        Outcome::AlreadyRunning => gctx
+            .shell()
+            .note("another huacnlee/cargo update is already running"),
         Outcome::UpToDate(current) => gctx
             .shell()
             .note(format!("huacnlee/cargo {current} is the latest release")),
@@ -95,6 +140,7 @@ pub fn run_now(gctx: &GlobalContext) -> CargoResult<()> {
 
 /// What an update did.
 enum Outcome {
+    AlreadyRunning,
     UpToDate(String),
     Updated { from: String, to: String },
 }
@@ -102,6 +148,7 @@ enum Outcome {
 impl std::fmt::Display for Outcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Outcome::AlreadyRunning => f.write_str("already running"),
             Outcome::UpToDate(current) => write!(f, "up to date ({current})"),
             Outcome::Updated { from, to } => write!(f, "updated {from} -> {to}"),
         }
@@ -203,13 +250,62 @@ fn no_window(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
+/// Removes the previous Windows backup only when the active binary is present,
+/// so a missing `target` never loses its sole `cargo.old.exe` fallback.
+fn cleanup_old_binary(bin: &Path, target: &Path) {
+    if target.exists() {
+        let _ = fs::remove_file(bin.join("cargo.old.exe"));
+    }
+}
+
+/// Removes `.cargo-staged-<pid>` files left behind by a killed updater.
+///
+/// Leaves `install.ps1`'s `.cargo-staged-<pid>.exe` files, directories, and
+/// non-numeric suffixes untouched.
+fn cleanup_stale_staged(bin: &Path) {
+    let Ok(entries) = fs::read_dir(bin) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(suffix) = name.strip_prefix(STAGED_PREFIX) else {
+            continue;
+        };
+        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Sweeps stale backups and orphaned `.cargo-staged-<pid>` files from `bin`
+/// and, when present, `bin/.cargo-fork`.
+fn cleanup_install_dirs(bin: &Path) {
+    let exe = format!("cargo{}", env::consts::EXE_SUFFIX);
+    cleanup_old_binary(bin, &bin.join(&exe));
+    cleanup_stale_staged(bin);
+    let keep = bin.join(".cargo-fork");
+    if keep.is_dir() {
+        cleanup_old_binary(&keep, &keep.join(&exe));
+        cleanup_stale_staged(&keep);
+    }
+}
+
 fn update(home: &Path) -> CargoResult<Outcome> {
     let current = RELEASE.context("not a release build")?;
+    let Some(_lock) = acquire_update_lock(home)? else {
+        return Ok(Outcome::AlreadyRunning);
+    };
     let bin = home.join("bin");
     let target = bin.join(format!("cargo{}", env::consts::EXE_SUFFIX));
     // Left by the previous update on Windows, where the running binary
-    // can only be moved aside.
-    let _ = fs::remove_file(bin.join("cargo.old.exe"));
+    // can only be moved aside, or by a killed updater in `bin` / `.cargo-fork`.
+    cleanup_install_dirs(&bin);
 
     let latest = latest_release()?;
     if !is_newer(&latest, current) {
@@ -424,27 +520,49 @@ fn extract_with_tar(archive: &Path, into: &Path, tar_exe: &Path) -> CargoResult<
 
 /// Renames `new` over `target`. Running cargo processes keep the old file.
 fn install(new: &Path, target: &Path) -> CargoResult<()> {
+    install_with(new, target, |src, dst| fs::rename(src, dst))
+}
+
+fn install_with<F>(new: &Path, target: &Path, rename_staged: F) -> CargoResult<()>
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
     let dir = target.parent().context("no install directory")?;
-    let staged = dir.join(format!(".cargo-staged-{}", std::process::id()));
-    fs::copy(new, &staged)?;
+    let staged_path = dir.join(format!("{STAGED_PREFIX}{}", std::process::id()));
+    let mut staged = StagedFile::new(staged_path.clone());
+    fs::copy(new, &staged_path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(&staged_path, fs::Permissions::from_mode(0o755))?;
     }
     #[cfg(windows)]
-    {
+    let (old, moved_old) = {
         // A running executable cannot be replaced, but it can be moved.
         let old = dir.join("cargo.old.exe");
-        let _ = fs::remove_file(&old);
-        if target.exists() {
+        let moved_old = if target.exists() {
+            let _ = fs::remove_file(&old);
             fs::rename(target, &old)?;
+            true
+        } else {
+            false
+        };
+        (old, moved_old)
+    };
+    if let Err(err) = rename_staged(&staged_path, target) {
+        #[cfg(windows)]
+        if moved_old {
+            if let Err(rollback_err) = fs::rename(&old, target) {
+                return Err(anyhow::Error::from(err).context(format!(
+                    "failed to restore {} from {} after install failure: {rollback_err}",
+                    target.display(),
+                    old.display()
+                )));
+            }
         }
+        return Err(err.into());
     }
-    if let Err(e) = fs::rename(&staged, target) {
-        let _ = fs::remove_file(&staged);
-        return Err(e.into());
-    }
+    staged.disarm();
     Ok(())
 }
 
@@ -456,7 +574,21 @@ fn unix_now() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+
+    fn staged_files_in(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| {
+                let name = e.ok()?.file_name().into_string().ok()?;
+                name.starts_with(STAGED_PREFIX).then_some(name)
+            })
+            .collect()
+    }
 
     #[test]
     fn release_order() {
@@ -485,6 +617,289 @@ mod tests {
             Some("b".repeat(64).as_str())
         );
         assert_eq!(expected_checksum(&sums, "cargo-1-z.zip"), None);
+    }
+
+    #[test]
+    fn acquire_update_lock_concurrent_rounds_mutual_exclusion() {
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 20;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let start = Barrier::new(THREADS);
+        let held = Barrier::new(THREADS);
+        let released = Barrier::new(THREADS);
+        let round_winners: Vec<AtomicUsize> = (0..ROUNDS).map(|_| AtomicUsize::new(0)).collect();
+        let errors = AtomicUsize::new(0);
+
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                let start = &start;
+                let held = &held;
+                let released = &released;
+                let round_winners = &round_winners;
+                let errors = &errors;
+                s.spawn(move || {
+                    for winner_count in round_winners {
+                        start.wait();
+                        let guard = match acquire_update_lock(home) {
+                            Ok(guard) => guard,
+                            Err(_) => {
+                                errors.fetch_add(1, Ordering::SeqCst);
+                                None
+                            }
+                        };
+                        if guard.is_some() {
+                            winner_count.fetch_add(1, Ordering::SeqCst);
+                        }
+                        // Hold the lock until every contender has observed contention.
+                        held.wait();
+                        drop(guard);
+                        // Ensure the winner has released the lock before the next round.
+                        released.wait();
+                    }
+                });
+            }
+        });
+
+        assert_eq!(errors.load(Ordering::SeqCst), 0);
+        for (round, count) in round_winners.iter().enumerate() {
+            assert_eq!(
+                count.load(Ordering::SeqCst),
+                1,
+                "round {round}: expected exactly 1 lock winner across {THREADS} threads"
+            );
+        }
+
+        let after = acquire_update_lock(home).unwrap();
+        assert!(after.is_some(), "lock should be acquirable after release");
+    }
+
+    #[test]
+    fn install_replaces_target_and_leaves_no_staged_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let new = tmp.path().join("downloaded-cargo");
+        let target = tmp.path().join(format!("cargo{}", env::consts::EXE_SUFFIX));
+        fs::write(&new, b"new-binary").unwrap();
+        fs::write(&target, b"old-binary").unwrap();
+
+        install(&new, &target).unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"new-binary");
+        assert!(
+            staged_files_in(tmp.path()).is_empty(),
+            "no staged files should remain after successful install"
+        );
+    }
+
+    #[test]
+    fn install_with_failure_rolls_back_target_and_cleans_staged_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let new = tmp.path().join("downloaded-cargo");
+        let target = tmp.path().join(format!("cargo{}", env::consts::EXE_SUFFIX));
+        fs::write(&new, b"new-binary").unwrap();
+        fs::write(&target, b"old-binary").unwrap();
+
+        let err = install_with(&new, &target, |_src, _dst| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "injected rename failure",
+            ))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("injected rename failure"));
+        assert!(
+            staged_files_in(tmp.path()).is_empty(),
+            "failed install must remove staged file"
+        );
+        assert!(target.exists(), "failed install must preserve target");
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            b"old-binary",
+            "target contents must be rolled back to the previous binary"
+        );
+        #[cfg(windows)]
+        assert!(
+            !tmp.path().join("cargo.old.exe").exists(),
+            "cargo.old.exe should be renamed back to target on rollback"
+        );
+    }
+
+    #[test]
+    fn install_real_failure_cleans_up_staged_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join(format!("cargo{}", env::consts::EXE_SUFFIX));
+        fs::write(&target, b"old-binary").unwrap();
+
+        // Missing source binary: copy fails before rename.
+        let missing = tmp.path().join("does-not-exist");
+        assert!(install(&missing, &target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"old-binary");
+        assert!(staged_files_in(tmp.path()).is_empty());
+
+        // Real OS rename failure after copy has already created the staged file.
+        let new = tmp.path().join("downloaded-cargo");
+        fs::write(&new, b"new-binary").unwrap();
+        #[cfg(windows)]
+        {
+            // A non-empty directory at `cargo.old.exe` blocks moving `target` aside.
+            let old_blocker = tmp.path().join("cargo.old.exe");
+            fs::create_dir(&old_blocker).unwrap();
+            fs::write(old_blocker.join("keep"), b"x").unwrap();
+
+            assert!(install(&new, &target).is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"old-binary");
+            assert!(
+                staged_files_in(tmp.path()).is_empty(),
+                "real install failure must remove staged file"
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            let dir_target = tmp.path().join("dir-target");
+            fs::create_dir(&dir_target).unwrap();
+            fs::write(dir_target.join("keep"), b"x").unwrap();
+
+            assert!(install(&new, &dir_target).is_err());
+            assert!(dir_target.join("keep").exists());
+            assert!(
+                staged_files_in(tmp.path()).is_empty(),
+                "real install failure must remove staged file"
+            );
+        }
+    }
+
+    #[test]
+    fn cleanup_stale_staged_only_removes_numeric_pid_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path();
+
+        let should_remove = [".cargo-staged-123", ".cargo-staged-0"];
+        let should_keep_files = [
+            ".cargo-staged-999.exe",
+            ".cargo-staged-",
+            ".cargo-staged-abc",
+            "cargo.exe",
+            "cargo.old.exe",
+        ];
+        for name in should_remove.iter().chain(should_keep_files.iter()) {
+            fs::write(bin.join(name), b"data").unwrap();
+        }
+        let staged_dir = bin.join(".cargo-staged-456");
+        fs::create_dir(&staged_dir).unwrap();
+        fs::write(staged_dir.join("nested"), b"data").unwrap();
+
+        cleanup_stale_staged(bin);
+
+        for name in should_remove {
+            assert!(
+                !bin.join(name).exists(),
+                "stale staged file {name} should be removed"
+            );
+        }
+        for name in should_keep_files {
+            assert!(bin.join(name).exists(), "file {name} must not be removed");
+        }
+        assert!(
+            staged_dir.is_dir() && staged_dir.join("nested").exists(),
+            "directory .cargo-staged-456 must not be removed"
+        );
+    }
+
+    #[test]
+    fn cleanup_install_dirs_sweeps_bin_and_cargo_fork() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path();
+        let exe = format!("cargo{}", env::consts::EXE_SUFFIX);
+        let keep = bin.join(".cargo-fork");
+        fs::create_dir(&keep).unwrap();
+
+        fs::write(bin.join(&exe), b"active").unwrap();
+        fs::write(bin.join("cargo.old.exe"), b"old-bin").unwrap();
+        fs::write(bin.join(".cargo-staged-111"), b"stale-bin").unwrap();
+
+        // In `.cargo-fork`: missing target preserves `cargo.old.exe`, while stale staged file is removed.
+        fs::write(keep.join("cargo.old.exe"), b"old-fork").unwrap();
+        fs::write(keep.join(".cargo-staged-222"), b"stale-fork").unwrap();
+        fs::write(keep.join(".cargo-staged-333.exe"), b"ps1-staged").unwrap();
+
+        cleanup_install_dirs(bin);
+
+        assert!(!bin.join("cargo.old.exe").exists());
+        assert!(!bin.join(".cargo-staged-111").exists());
+        assert!(!keep.join(".cargo-staged-222").exists());
+        assert!(keep.join(".cargo-staged-333.exe").exists());
+        assert!(
+            keep.join("cargo.old.exe").exists(),
+            "backup in .cargo-fork must stay while target is missing"
+        );
+
+        // Once `.cargo-fork/cargo` exists, its old backup is cleaned too.
+        fs::write(keep.join(&exe), b"fork-active").unwrap();
+        cleanup_install_dirs(bin);
+        assert!(!keep.join("cargo.old.exe").exists());
+    }
+
+    #[test]
+    fn cleanup_old_binary_preserves_backup_when_target_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path();
+        let old = bin.join("cargo.old.exe");
+        let target = bin.join(format!("cargo{}", env::consts::EXE_SUFFIX));
+
+        fs::write(&old, b"backup").unwrap();
+        cleanup_old_binary(bin, &target);
+        assert!(
+            old.exists() && fs::read(&old).unwrap() == b"backup",
+            "cargo.old.exe must be kept while target is missing"
+        );
+
+        fs::write(&target, b"active").unwrap();
+        cleanup_old_binary(bin, &target);
+        assert!(
+            !old.exists(),
+            "cargo.old.exe should be removed once target exists"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"active");
+    }
+
+    #[test]
+    fn already_running_preserves_log_and_stamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let log_path = home.join(LOG_FILE);
+        let stamp_path = home.join(STAMP_FILE);
+        let initial_log = "1700000000 failed: network timeout\n";
+        fs::write(&log_path, initial_log).unwrap();
+
+        record_child_outcome(home, Ok(Outcome::AlreadyRunning));
+        assert_eq!(fs::read_to_string(&log_path).unwrap(), initial_log);
+        assert!(!stamp_path.exists());
+
+        let fg = record_foreground_outcome(home, Ok(Outcome::AlreadyRunning)).unwrap();
+        assert!(matches!(fg, Outcome::AlreadyRunning));
+        assert_eq!(fs::read_to_string(&log_path).unwrap(), initial_log);
+        assert!(!stamp_path.exists());
+
+        // Child updates log on real outcomes, without writing STAMP_FILE (maybe_spawn already did).
+        record_child_outcome(home, Ok(Outcome::UpToDate("0.103.0-1".to_string())));
+        let child_log = fs::read_to_string(&log_path).unwrap();
+        assert!(child_log.ends_with(" up to date (0.103.0-1)\n"));
+        assert!(!stamp_path.exists());
+
+        // Foreground writes both log and STAMP_FILE on real outcomes.
+        let updated = record_foreground_outcome(
+            home,
+            Ok(Outcome::Updated {
+                from: "0.103.0-1".to_string(),
+                to: "0.103.0-2".to_string(),
+            }),
+        )
+        .unwrap();
+        assert!(matches!(updated, Outcome::Updated { .. }));
+        let fg_log = fs::read_to_string(&log_path).unwrap();
+        assert!(fg_log.ends_with(" updated 0.103.0-1 -> 0.103.0-2\n"));
+        assert!(stamp_path.exists());
     }
 
     #[cfg(windows)]

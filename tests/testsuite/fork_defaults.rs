@@ -138,6 +138,26 @@ fn shared_cache_home_env_overrides_config_without_enabling_shared_deps() {
 }
 
 #[cargo_test]
+fn invalid_config_keeps_manifest_context() {
+    // Resolving a registry dependency reads the config while parsing the manifest.
+    let p = project_with_shared_cache_home();
+    p.change_file(".cargo/config.toml", "4");
+    fork_cargo(&p, "check")
+        .with_status(101)
+        .with_stderr_contains("[ERROR] failed to parse manifest at `[ROOT]/foo/Cargo.toml`")
+        .with_stderr_contains("  could not load Cargo configuration")
+        .run();
+}
+
+#[cargo_test]
+fn opting_out_ignores_shared_cache_home() {
+    let p = project().file("src/main.rs", "fn main() {}").build();
+    p.cargo("check")
+        .env("CARGO_BUILD_SHARED_CACHE_HOME", "")
+        .run();
+}
+
+#[cargo_test]
 fn empty_shared_cache_home_is_rejected() {
     let p = project().file("src/main.rs", "fn main() {}").build();
     fork_cargo(&p, "build")

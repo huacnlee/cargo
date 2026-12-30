@@ -74,8 +74,8 @@ pub struct Workspace<'gctx> {
     /// This directory may be shared between multiple workspaces.
     build_dir: Option<Filesystem>,
 
-    /// Common parent of project build directories and `shared-deps`.
-    shared_targets_dir: Filesystem,
+    /// Common parent of project build directories and `shared-deps` when sharing is enabled.
+    shared_targets_dir: Option<Filesystem>,
 
     /// See [`Workspace::shared_build_dir_root`].
     shared_build_dir_root: OnceCell<Option<PathBuf>>,
@@ -224,7 +224,7 @@ impl<'gctx> Workspace<'gctx> {
     /// root and all member packages. It will then validate the workspace
     /// before returning it, so `Ok` is only returned for valid workspaces.
     pub fn new(manifest_path: &Path, gctx: &'gctx GlobalContext) -> CargoResult<Workspace<'gctx>> {
-        let mut ws = Workspace::new_default(manifest_path.to_path_buf(), gctx)?;
+        let mut ws = Workspace::new_default(manifest_path.to_path_buf(), gctx);
 
         if manifest_path.is_relative() {
             bail!(
@@ -241,6 +241,8 @@ impl<'gctx> Workspace<'gctx> {
             ws.target_dir = gctx.target_dir()?;
             ws.build_dir = gctx.build_dir(ws.root_manifest())?;
         } else {
+            // Load configuration after find_root so errors retain the manifest path.
+            ws.shared_targets_dir = Some(gctx.shared_targets_dir()?);
             if gctx.target_dir()?.is_some() {
                 gctx.shell().warn(
                     "ignoring the configured target directory (--target-dir, \
@@ -264,8 +266,8 @@ impl<'gctx> Workspace<'gctx> {
         Ok(ws)
     }
 
-    fn new_default(current_manifest: PathBuf, gctx: &'gctx GlobalContext) -> CargoResult<Self> {
-        Ok(Workspace {
+    fn new_default(current_manifest: PathBuf, gctx: &'gctx GlobalContext) -> Workspace<'gctx> {
+        Workspace {
             gctx,
             current_manifest,
             packages: Packages {
@@ -275,7 +277,7 @@ impl<'gctx> Workspace<'gctx> {
             root_manifest: None,
             target_dir: None,
             build_dir: None,
-            shared_targets_dir: gctx.shared_targets_dir()?,
+            shared_targets_dir: None,
             shared_build_dir_root: OnceCell::new(),
             members: IndexSet::default(),
             member_ids: HashSet::default(),
@@ -291,7 +293,7 @@ impl<'gctx> Workspace<'gctx> {
             resolve_publish_time: None,
             custom_metadata: None,
             local_overlays: HashMap::default(),
-        })
+        }
     }
 
     /// Creates a "temporary workspace" from one package which only contains
@@ -309,7 +311,7 @@ impl<'gctx> Workspace<'gctx> {
         target_dir: Option<Filesystem>,
         require_optional_deps: bool,
     ) -> CargoResult<Workspace<'gctx>> {
-        let mut ws = Workspace::new_default(package.manifest_path().to_path_buf(), gctx)?;
+        let mut ws = Workspace::new_default(package.manifest_path().to_path_buf(), gctx);
         ws.is_ephemeral = true;
         ws.require_optional_deps = require_optional_deps;
         let id = package.package_id();
@@ -318,13 +320,13 @@ impl<'gctx> Workspace<'gctx> {
             .packages
             .insert(ws.current_manifest.clone(), package);
         // Only cargo itself picks a target directory here, never the user.
-        ws.target_dir = match target_dir {
-            Some(dir) => Some(dir),
+        match target_dir {
+            Some(dir) => ws.target_dir = Some(dir),
             None if crate::workspace::features::is_fork_defaults_opt_out() => {
-                ws.gctx.target_dir()?
+                ws.target_dir = gctx.target_dir()?;
             }
-            None => None,
-        };
+            None => ws.shared_targets_dir = Some(gctx.shared_targets_dir()?),
+        }
         ws.build_dir = ws.target_dir.clone();
         ws.members.insert(ws.current_manifest.clone());
         ws.member_ids.insert(id);
@@ -539,13 +541,12 @@ impl<'gctx> Workspace<'gctx> {
             self.gctx()
                 .custom_build_dir(&default, self.root_manifest())
                 .expect("template is correct")
-        } else if crate::workspace::features::is_fork_defaults_opt_out() {
-            self.default_target_dir()
-        } else {
+        } else if let Some(targets) = &self.shared_targets_dir {
             // Checkouts of the same project (e.g. many `git worktree`s) share
             // one build-dir so that dependencies are built once.
-            self.shared_targets_dir
-                .join(context::workspace_name(self.root_manifest()))
+            targets.join(context::workspace_name(self.root_manifest()))
+        } else {
+            self.default_target_dir()
         }
     }
 
@@ -556,19 +557,15 @@ impl<'gctx> Workspace<'gctx> {
     ///
     /// `CARGO_SHARED_DEPS=0` keeps them in the project's build-dir.
     pub fn shared_deps_dir(&self) -> Option<PathBuf> {
+        let targets = self.shared_targets_dir.as_ref()?;
         if self.build_dir.is_some()
             || self.target_dir.is_some()
             || self.root_maybe().is_embedded()
-            || crate::workspace::features::is_fork_defaults_opt_out()
             || self.gctx.get_env_os("CARGO_SHARED_DEPS") == Some("0".as_ref())
         {
             return None;
         }
-        Some(
-            self.shared_targets_dir
-                .join("shared-deps")
-                .into_path_unlocked(),
-        )
+        Some(targets.join("shared-deps").into_path_unlocked())
     }
 
     /// The canonical workspace root, if the build-dir lives outside of it and

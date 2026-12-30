@@ -306,9 +306,7 @@ impl Filesystem {
         gctx: &GlobalContext,
         msg: &str,
     ) -> CargoResult<FileLock> {
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create(true);
-        let (path, f) = self.open(path.as_ref(), &opts, true)?;
+        let (path, f) = self.open_shared_lock(path.as_ref())?;
         acquire(gctx, msg, &path, &|| imp::try_lock_shared(&f), &|| {
             imp::lock_shared(&f)
         })?;
@@ -323,14 +321,27 @@ impl Filesystem {
         &self,
         path: P,
     ) -> CargoResult<Option<FileLock>> {
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create(true);
-        let (path, f) = self.open(path.as_ref(), &opts, true)?;
+        let (path, f) = self.open_shared_lock(path.as_ref())?;
         if try_acquire(&path, &|| imp::try_lock_shared(&f))? {
             Ok(Some(FileLock { f: Some(f), path }))
         } else {
             Ok(None)
         }
+    }
+
+    fn open_shared_lock(&self, path: &Path) -> CargoResult<(PathBuf, File)> {
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true);
+        // On Windows, OPEN_ALWAYS is expensive even for existing unit locks,
+        // especially through a directory junction. Keep the same access rights.
+        #[cfg(windows)]
+        match self.open(path, &opts, false) {
+            Err(e)
+                if e.downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => {}
+            result => return result,
+        }
+        self.open(path, opts.create(true), true)
     }
 
     fn open(&self, path: &Path, opts: &OpenOptions, create: bool) -> CargoResult<(PathBuf, File)> {
@@ -606,5 +617,61 @@ mod imp {
     fn is_would_block(error: &io::Error) -> bool {
         matches!(error.raw_os_error(), Some(libc::EACCES | libc::EAGAIN))
             || error.kind() == io::ErrorKind::WouldBlock
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::Barrier;
+
+    #[test]
+    fn concurrent_shared_locks_create_one_lock_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Filesystem::new(tmp.path().to_owned());
+        let path = "missing/unit/.lock";
+        let start = Barrier::new(8);
+        let locks = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        root.try_open_ro_shared_create(path).unwrap().unwrap()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+
+        assert!(root.try_open_rw_exclusive_create(path).unwrap().is_none());
+        drop(locks);
+        assert!(root.try_open_rw_exclusive_create(path).unwrap().is_some());
+    }
+
+    #[test]
+    fn existing_shared_lock_still_requires_write_access() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Filesystem::new(tmp.path().to_owned());
+        let path = tmp.path().join(".lock");
+        fs::write(&path, b"keep").unwrap();
+        let original = fs::metadata(&path).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&path, readonly).unwrap();
+
+        let gctx = GlobalContext::default().unwrap();
+        let result = root.open_ro_shared_create(".lock", &gctx, "test");
+        fs::set_permissions(&path, original).unwrap();
+        let err = result.unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let _lock = root.open_ro_shared_create(".lock", &gctx, "test").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"keep");
     }
 }

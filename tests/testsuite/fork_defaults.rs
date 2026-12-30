@@ -132,9 +132,10 @@ fn gc_collects_orphan_outputs_and_keeps_live_build() {
     let stale_bin = p.bin("stale_bin");
     let stale_pdb = stale_bin.with_extension("pdb");
     let stale_dep = stale_bin.with_extension("d");
+    let stale_bin_dep_target = stale_bin.to_str().unwrap().replace(' ', "\\ ");
     fs::write(&stale_bin, "stale bin").unwrap();
     fs::write(&stale_pdb, "stale pdb").unwrap();
-    fs::write(&stale_dep, "").unwrap();
+    fs::write(&stale_dep, format!("{stale_bin_dep_target}: src/main.rs\n")).unwrap();
 
     let now = filetime::FileTime::now().unix_seconds();
     let older_src = filetime::FileTime::from_unix_time(now - 3 * 24 * 3600, 0);

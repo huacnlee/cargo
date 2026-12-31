@@ -335,11 +335,19 @@ impl Filesystem {
         // On Windows, OPEN_ALWAYS is expensive even for existing unit locks,
         // especially through a directory junction. Keep the same access rights.
         #[cfg(windows)]
+        use windows_sys::Win32::Foundation::ERROR_PATH_NOT_FOUND;
+        #[cfg(windows)]
         match self.open(path, &opts, false) {
-            Err(e)
-                if e.downcast_ref::<io::Error>()
-                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => {}
-            result => return result,
+            Err(e) => match e.downcast_ref::<io::Error>() {
+                // A new build unit has no directory yet. Create it now instead
+                // of after another open that has to fail.
+                Some(io) if io.raw_os_error() == Some(ERROR_PATH_NOT_FOUND as i32) => {
+                    paths::create_dir_all(self.root.join(path).parent().unwrap())?;
+                }
+                Some(io) if io.kind() == io::ErrorKind::NotFound => {}
+                _ => return Err(e),
+            },
+            opened => return opened,
         }
         self.open(path, opts.create(true), true)
     }

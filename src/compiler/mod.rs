@@ -872,13 +872,18 @@ fn link_targets(
 ) -> CargoResult<Work> {
     let bcx = build_runner.bcx;
     let outputs = build_runner.outputs(unit)?;
+    let json_messages = bcx.build_config.emit_json();
+    // Intermediate outputs only need to be inspected here for JSON artifact messages.
+    if !json_messages && outputs.iter().all(|output| output.hardlink.is_none()) {
+        return Ok(Work::noop());
+    }
+
     let export_dir = build_runner.files().export_dir();
     let package_id = unit.pkg.package_id();
     let manifest_path = PathBuf::from(unit.pkg.manifest_path());
     let profile = unit.profile.clone();
     let unit_mode = unit.mode;
     let features = unit.features.iter().map(|s| s.to_string()).collect();
-    let json_messages = bcx.build_config.emit_json();
     let executable = build_runner.get_executable(unit)?;
     let mut target = Target::clone(&unit.target);
     if let TargetSourcePath::Metabuild = target.src_path() {

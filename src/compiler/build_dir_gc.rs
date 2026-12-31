@@ -250,18 +250,10 @@ fn run_inner(build_runner: &BuildRunner<'_, '_>, build_start: SystemTime) -> Car
     let now = FileTime::now();
     let files = build_runner.files();
     let mut live = HashSet::default();
-    let mut live_outputs = HashSet::default();
     for unit in build_runner.bcx.unit_graph.keys() {
         let dir = files.build_unit_dir(unit);
         if live.insert(dir.clone()) && dir.is_dir() {
             touch(&dir.join(LAST_USE_FILE), now)?;
-        }
-        for output in build_runner.outputs(unit)?.iter() {
-            if let Some(ref dst) = output.hardlink
-                && output.path.exists()
-            {
-                live_outputs.insert(dst.clone());
-            }
         }
     }
 
@@ -322,6 +314,16 @@ fn run_inner(build_runner: &BuildRunner<'_, '_>, build_start: SystemTime) -> Car
             collect_variants(&root, settings.shared_max_unused)?;
             let target_dir = ws.target_dir().into_path_unlocked();
             let host_triple = build_runner.bcx.host_triple();
+            let mut live_outputs = HashSet::default();
+            for unit in build_runner.bcx.unit_graph.keys() {
+                for output in build_runner.outputs(unit)?.iter() {
+                    if let Some(ref dst) = output.hardlink
+                        && output.path.exists()
+                    {
+                        live_outputs.insert(dst.clone());
+                    }
+                }
+            }
             collect_orphan_outputs(
                 &target_dir,
                 &root,
@@ -942,7 +944,7 @@ fn live_output_key(path: &Path) -> DepInfoKey {
     let normalized: PathBuf = path.components().collect();
     #[cfg(windows)]
     if let Some(s) = normalized.to_str() {
-        return DepInfoKey::CaseInsensitive(s.to_lowercase());
+        return DepInfoKey::CaseInsensitive(s.to_ascii_lowercase());
     }
     DepInfoKey::Exact(normalized.into_os_string())
 }
@@ -951,7 +953,7 @@ fn live_output_key(path: &Path) -> DepInfoKey {
 fn exact_dep_info_key(stem: &std::ffi::OsStr) -> DepInfoKey {
     #[cfg(windows)]
     if let Some(s) = stem.to_str() {
-        return DepInfoKey::CaseInsensitive(s.to_lowercase());
+        return DepInfoKey::CaseInsensitive(s.to_ascii_lowercase());
     }
     DepInfoKey::Exact(stem.to_os_string())
 }
@@ -2952,6 +2954,85 @@ mod tests {
             exact_dep_info_key(OsStr::new("Foo")),
             exact_dep_info_key(OsStr::new("foo"))
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn orphan_outputs_does_not_fold_unicode_lookalikes_on_windows() {
+        use std::ffi::OsStr;
+
+        assert_ne!(
+            exact_dep_info_key(OsStr::new("K.exe")),
+            exact_dep_info_key(OsStr::new("\u{212A}.exe"))
+        );
+        assert_ne!(
+            live_output_key(Path::new("target/debug/K.exe")),
+            live_output_key(Path::new("target/debug/\u{212A}.exe"))
+        );
+        assert_ne!(
+            exact_dep_info_key(OsStr::new("I.exe")),
+            exact_dep_info_key(OsStr::new("\u{0130}.exe"))
+        );
+        assert_ne!(
+            live_output_key(Path::new("target/debug/I.exe")),
+            live_output_key(Path::new("target/debug/\u{0130}.exe"))
+        );
+
+        let tmp = std::env::temp_dir().join(format!(
+            "build-dir-gc-orphans-win-unicode-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let profile = tmp.join("target/debug");
+        let build_dir = tmp.join("build-dir");
+        let unit = build_dir.join("unit");
+        fs::create_dir_all(&profile).unwrap();
+        fs::create_dir_all(&unit).unwrap();
+        fs::write(profile.join(".cargo-lock"), "").unwrap();
+
+        let k_exe = profile.join("K.exe");
+        let k_dep = profile.join("K.d");
+        let kelvin_exe = profile.join("\u{212A}.exe");
+        let i_exe = profile.join("I.exe");
+        let i_dep = profile.join("I.d");
+        let dotted_i_exe = profile.join("\u{0130}.exe");
+
+        fs::write(&k_exe, "k").unwrap();
+        fs::hard_link(&k_exe, unit.join("K.exe")).unwrap();
+        write_dep_info(&k_dep, &k_exe);
+        fs::write(&kelvin_exe, "kelvin").unwrap();
+
+        fs::write(&i_exe, "i").unwrap();
+        fs::hard_link(&i_exe, unit.join("I.exe")).unwrap();
+        write_dep_info(&i_dep, &i_exe);
+        fs::write(&dotted_i_exe, "dotted").unwrap();
+
+        for p in [&k_exe, &k_dep, &kelvin_exe, &i_exe, &i_dep, &dotted_i_exe] {
+            filetime::set_file_mtime(p, days_ago(3)).unwrap();
+        }
+
+        let mut removed = Removed::default();
+        let day = Duration::from_secs(24 * 3600);
+        collect_orphan_outputs(
+            &tmp.join("target"),
+            &build_dir,
+            "x86_64-pc-windows-msvc",
+            &HashSet::default(),
+            day,
+            &mut removed,
+        )
+        .unwrap();
+        let result = (
+            k_exe.exists(),
+            k_dep.exists(),
+            kelvin_exe.exists(),
+            i_exe.exists(),
+            i_dep.exists(),
+            dotted_i_exe.exists(),
+            removed.count,
+        );
+        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(result, (true, true, true, true, true, true, 0));
     }
 
     #[cfg(any(unix, windows))]

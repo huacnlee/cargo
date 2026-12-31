@@ -97,6 +97,90 @@ fn gc_records_build_sizes() {
 }
 
 #[cargo_test]
+fn gc_collects_orphan_outputs_and_keeps_live_build() {
+    fn backdate_tree(dir: &std::path::Path, time: filetime::FileTime) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                backdate_tree(&path, time);
+            } else if meta.is_file() {
+                let _ = filetime::set_file_mtime(&path, time);
+            }
+        }
+    }
+
+    let p = project()
+        .file("src/main.rs", r#"fn main() { println!("hello"); }"#)
+        .build();
+    fork_cargo(&p, "build").run();
+
+    let bin = p.bin("foo");
+    let pdb = bin.with_extension("pdb");
+    let dep = bin.with_extension("d");
+    assert!(bin.is_file());
+    let had_pdb = pdb.is_file();
+    let had_dep = dep.is_file();
+
+    // Plant genuine stale orphan sibling outputs (nlink == 1, no build unit)
+    // alongside the live build to prove orphan GC actually ran end-to-end.
+    let stale_bin = p.bin("stale_bin");
+    let stale_pdb = stale_bin.with_extension("pdb");
+    let stale_dep = stale_bin.with_extension("d");
+    let stale_bin_dep_target = stale_bin.to_str().unwrap().replace(' ', "\\ ");
+    fs::write(&stale_bin, "stale bin").unwrap();
+    fs::write(&stale_pdb, "stale pdb").unwrap();
+    fs::write(&stale_dep, format!("{stale_bin_dep_target}: src/main.rs\n")).unwrap();
+
+    let now = filetime::FileTime::now().unix_seconds();
+    let older_src = filetime::FileTime::from_unix_time(now - 3 * 24 * 3600, 0);
+    let old = filetime::FileTime::from_unix_time(now - 2 * 24 * 3600, 0);
+    filetime::set_file_mtime(p.root().join("Cargo.toml"), older_src).unwrap();
+    filetime::set_file_mtime(p.root().join("src/main.rs"), older_src).unwrap();
+    backdate_tree(&shared_build_dir(), old);
+    for path in [&bin, &stale_bin, &stale_pdb, &stale_dep] {
+        filetime::set_file_mtime(path, old).unwrap();
+    }
+    if had_pdb {
+        filetime::set_file_mtime(&pdb, old).unwrap();
+    }
+    if had_dep {
+        filetime::set_file_mtime(&dep, old).unwrap();
+    }
+
+    fork_cargo(&p, "build")
+        .env("CARGO_BUILD_GC_FREQUENCY", "always")
+        .run();
+    assert!(!stale_bin.exists(), "orphan binary was not removed by GC");
+    #[cfg(all(target_os = "windows", target_env = "msvc"))]
+    assert!(!stale_pdb.exists(), "orphan pdb was not removed by GC");
+    #[cfg(not(all(target_os = "windows", target_env = "msvc")))]
+    assert!(
+        stale_pdb.exists(),
+        "unrelated pdb should not be removed on non-msvc targets"
+    );
+    assert!(!stale_dep.exists(), "orphan dep-info was not removed by GC");
+    assert!(bin.is_file(), "live output was removed by build GC");
+    if had_pdb {
+        assert!(pdb.is_file(), "live pdb was removed by build GC");
+    }
+    if had_dep {
+        assert!(dep.is_file(), "live dep-info was removed by build GC");
+    }
+
+    fork_cargo(&p, "run")
+        .env("CARGO_BUILD_GC_FREQUENCY", "always")
+        .with_stdout_data("hello\n")
+        .run();
+    assert!(bin.is_file(), "live output was removed during cargo run");
+}
+
+#[cargo_test]
 fn gc_keeps_build_script_outputs_above_out_dir() {
     let p = project()
         .file(

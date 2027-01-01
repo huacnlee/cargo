@@ -345,7 +345,7 @@ pub fn lock_out_dir(link: &Path) -> CargoResult<fs::File> {
         flock::lock_exclusive(&file)
             .with_context(|| format!("failed to lock `{}`", path.display()))?;
         // GC may have removed the file while this waited for it.
-        if is_current_lock(&file, &path) {
+        if is_current_lock(&file, &path)? {
             return Ok(file);
         }
     }
@@ -355,7 +355,7 @@ pub fn lock_out_dir(link: &Path) -> CargoResult<fs::File> {
 fn try_lock_out_dir(link: &Path) -> CargoResult<Option<fs::File>> {
     let path = link.with_extension("lock");
     let file = open_out_dir_lock(&path)?;
-    let locked = flock::try_lock_exclusive(&file).is_ok() && is_current_lock(&file, &path);
+    let locked = flock::try_lock_exclusive(&file).is_ok() && is_current_lock(&file, &path)?;
     Ok(locked.then_some(file))
 }
 
@@ -635,10 +635,16 @@ impl SharedUnits {
                 return true;
             };
             match flock::try_lock_exclusive(&file) {
-                // `build_dir_gc` removes files that were not used for long.
-                Ok(()) if !is_current_lock(&file, &path) => continue,
                 Ok(()) => {
-                    let _ = filetime::set_file_mtime(&path, FileTime::now());
+                    // GC removes unused claims. If the check fails, keep the
+                    // lock we got but don't touch a possibly unrelated path.
+                    match is_current_lock(&file, &path) {
+                        Ok(false) => continue,
+                        Ok(true) => {
+                            let _ = filetime::set_file_mtime(&path, FileTime::now());
+                        }
+                        Err(_) => {}
+                    }
                     claims.insert(path, file);
                     return true;
                 }

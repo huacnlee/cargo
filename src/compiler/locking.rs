@@ -291,27 +291,55 @@ struct UnitLock {
 fn open_current_lock(mut open: impl FnMut() -> CargoResult<FileLock>) -> CargoResult<FileLock> {
     loop {
         let lock = open()?;
-        if is_current_lock(lock.file(), lock.path()) {
+        if is_current_lock(lock.file(), lock.path())? {
             return Ok(lock);
         }
         tracing::debug!("{} was replaced while locking it", lock.path().display());
     }
 }
 
-/// Whether `path` still names the open `file`. Missing paths also return false.
+/// Whether GC left this lock in place between opening and locking it.
+/// Only a known stale lock should make a caller retry.
 #[cfg(unix)]
-pub(super) fn is_current_lock(file: &std::fs::File, path: &std::path::Path) -> bool {
+pub(super) fn is_current_lock(file: &std::fs::File, path: &Path) -> CargoResult<bool> {
     use std::os::unix::fs::MetadataExt;
-    match (file.metadata(), std::fs::metadata(path)) {
+    Ok(match (file.metadata(), std::fs::metadata(path)) {
         (Ok(locked), Ok(current)) => locked.dev() == current.dev() && locked.ino() == current.ino(),
         _ => false,
-    }
+    })
 }
 
-/// Non-Unix platforms retain the existing behavior without an identity check.
-#[cfg(not(unix))]
-pub(super) fn is_current_lock(_file: &std::fs::File, _path: &std::path::Path) -> bool {
-    true
+#[cfg(windows)]
+pub(super) fn is_current_lock(file: &std::fs::File, path: &Path) -> CargoResult<bool> {
+    use anyhow::Context;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandleEx,
+    };
+
+    // GC unlinks locks, never renames them. The old handle stays delete-pending
+    // even if another Cargo has already created a new file at the same path.
+    // Query the handle instead of opening every unit's lock a second time.
+    let mut info = FILE_STANDARD_INFO::default();
+    // SAFETY: The file stays open and the buffer matches FileStandardInfo.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileStandardInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("failed to check lock `{}`", path.display()));
+    }
+    Ok(!info.DeletePending)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(super) fn is_current_lock(_file: &std::fs::File, _path: &Path) -> CargoResult<bool> {
+    Ok(true)
 }
 
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
@@ -329,11 +357,10 @@ impl Display for LockKey {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
     use crate::GlobalContext;
-    use std::os::unix::fs::MetadataExt;
 
     #[test]
     fn lock_is_retaken_when_its_file_is_replaced() {
@@ -346,6 +373,7 @@ mod tests {
         let lock = open_current_lock(|| {
             let lock = fs.open_ro_shared_create(GC_LOCK_FILE, &gctx, "test")?;
             opened.push(());
+            assert!(opened.len() <= 3, "a live lock must not be retried");
             // GC drops an empty package while the builder waits for its lock.
             if opened.len() == 1 {
                 std::fs::remove_file(&lock_path)?;
@@ -357,10 +385,20 @@ mod tests {
         })
         .unwrap();
         assert_eq!(opened.len(), 3);
-        assert!(is_current_lock(lock.file(), lock.path()));
-        let current = std::fs::metadata(&lock_path).unwrap();
-        let held = lock.file().metadata().unwrap();
-        assert_eq!((held.dev(), held.ino()), (current.dev(), current.ino()));
+        assert!(is_current_lock(lock.file(), lock.path()).unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let current = std::fs::metadata(&lock_path).unwrap();
+            let held = lock.file().metadata().unwrap();
+            assert_eq!((held.dev(), held.ino()), (current.dev(), current.ino()));
+        }
+        #[cfg(windows)]
+        assert!(
+            fs.try_open_rw_exclusive_create(GC_LOCK_FILE)
+                .unwrap()
+                .is_none()
+        );
         drop(lock);
         std::fs::remove_dir_all(tmp).unwrap();
     }
@@ -374,11 +412,11 @@ mod tests {
         let lock = fs
             .open_ro_shared_create(GC_LOCK_FILE, &gctx, "test")
             .unwrap();
-        assert!(is_current_lock(lock.file(), lock.path()));
+        assert!(is_current_lock(lock.file(), lock.path()).unwrap());
         std::fs::remove_file(tmp.join(GC_LOCK_FILE)).unwrap();
-        assert!(!is_current_lock(lock.file(), lock.path()));
+        assert!(!is_current_lock(lock.file(), lock.path()).unwrap());
         std::fs::write(tmp.join(GC_LOCK_FILE), "").unwrap();
-        assert!(!is_current_lock(lock.file(), lock.path()));
+        assert!(!is_current_lock(lock.file(), lock.path()).unwrap());
         drop(lock);
         std::fs::remove_dir_all(tmp).unwrap();
     }

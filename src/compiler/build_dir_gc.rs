@@ -724,7 +724,7 @@ fn cleanup_orphan_gc_locks(pkg: &Path) {
             .open(&lock_path)
         {
             if flock::try_lock_exclusive(&file).is_ok()
-                && super::locking::is_current_lock(&file, &lock_path)
+                && super::locking::is_current_lock(&file, &lock_path).unwrap_or(false)
                 && unit_name.is_none_or(|u| !pkg.join(u).exists())
             {
                 let _ = fs::remove_file(&lock_path);
@@ -758,7 +758,7 @@ fn drop_empty_package(pkg: &Path) -> CargoResult<()> {
 fn drop_empty_package_with_file(pkg: &Path, file: fs::File) -> CargoResult<()> {
     match flock::try_lock_exclusive(&file) {
         Ok(()) => {
-            if !super::locking::is_current_lock(&file, &pkg.join(GC_LOCK_FILE)) {
+            if !super::locking::is_current_lock(&file, &pkg.join(GC_LOCK_FILE)).unwrap_or(false) {
                 return Ok(());
             }
             if has_package_content(pkg).is_ok_and(|content| !content) {
@@ -1306,7 +1306,7 @@ fn remove_with_file(
     let _gc_lock = if let Some((lock_path, file)) = lock_info {
         match flock::try_lock_exclusive(&file) {
             Ok(()) => {
-                if !super::locking::is_current_lock(&file, &lock_path) {
+                if !super::locking::is_current_lock(&file, &lock_path).unwrap_or(false) {
                     removed.skipped_in_use = true;
                     return Ok(0);
                 }
@@ -1571,7 +1571,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn stale_gc_cannot_remove_builder_unit() {
         let pkg = std::env::temp_dir().join(format!("gc-stale-unit-{}", std::process::id()));
         let _ = fs::remove_dir_all(&pkg);
